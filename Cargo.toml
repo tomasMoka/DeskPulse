@@ -22,3 +22,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 device-hub-api = { path = "crates/device-hub-api" }
 tokio = { version = "1", features = ["fs", "io-util", "net", "rt", "sync", "time"] }
+
+# 截图在开发构建里也要够快：PNG 编码走 png → fdeflate 等纯 Rust 压缩实现，
+# 未优化的 debug 构建里一次全屏编码要 2 秒。只给这几个依赖开优化，
+# 本地 crate 仍保留调试信息与增量构建。
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3

@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { errorText, invoke } from '../shared/tauri';
+import { snapshotCanvas } from '../shared/snapshot';
 
 const message = ref('正在加载截图…');
-const imageUrl = ref('');
+const ready = ref(false);
+const stage = ref<HTMLCanvasElement>();
 const natural = ref({ width: 0, height: 0 });
 /** 0.2–1：1 为完全不透明。窗口本身是透明的，降下来就能看到身后的内容。 */
 const opacity = ref(1);
@@ -13,21 +15,6 @@ let disposed = false;
 
 const zoomStep = 1.1;
 const opacityStep = 0.05;
-
-function release(): void {
-  if (imageUrl.value) URL.revokeObjectURL(imageUrl.value);
-  imageUrl.value = '';
-}
-
-function loaded(event: Event): void {
-  const img = event.target as HTMLImageElement;
-  natural.value = { width: img.naturalWidth, height: img.naturalHeight };
-}
-
-function failed(): void {
-  release();
-  message.value = '无法读取贴图';
-}
 
 function clampOpacity(value: number): number {
   return Math.min(1, Math.max(0.2, Math.round(value * 20) / 20));
@@ -90,19 +77,32 @@ onMounted(async () => {
   window.addEventListener('keydown', onKey);
   try {
     const bytes = await invoke<ArrayBuffer>('take_pin');
-    if (!disposed) imageUrl.value = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
-  } catch (reason) { message.value = errorText(reason); }
+    if (disposed) return;
+    // 后端给的是像素快照（DPIX）：putImageData 进离屏 canvas，再画到窗口里的 canvas，不解码 PNG。
+    const snapshot = snapshotCanvas(bytes);
+    if (!snapshot) throw new Error('无法读取贴图');
+    natural.value = { width: snapshot.width, height: snapshot.height };
+    ready.value = true;
+    await nextTick();
+    const canvas = stage.value;
+    if (!canvas) throw new Error('无法读取贴图');
+    canvas.width = snapshot.width;
+    canvas.height = snapshot.height;
+    canvas.getContext('2d')!.drawImage(snapshot, 0, 0);
+  } catch (reason) {
+    ready.value = false;
+    message.value = errorText(reason) || '无法读取贴图';
+  }
 });
 onBeforeUnmount(() => {
   disposed = true;
   window.removeEventListener('keydown', onKey);
-  release();
 });
 </script>
 
 <template>
-  <div v-if="imageUrl" class="pin-stage" @wheel.prevent="onWheel" @dblclick="onDoubleClick">
-    <img :src="imageUrl" alt="置顶截图" draggable="false" :style="{ opacity }" @error="failed" @load="loaded">
+  <div v-if="ready" class="pin-stage" @wheel.prevent="onWheel" @dblclick="onDoubleClick">
+    <canvas ref="stage" class="pin-image" aria-label="置顶截图" :style="{ opacity }"></canvas>
     <div v-if="!clickThrough" class="pin-tools" role="toolbar" aria-label="贴图操作">
       <button type="button" title="缩小（-）" aria-label="缩小" @click.stop="zoom(1 / zoomStep)">−</button>
       <button type="button" title="放大（+）" aria-label="放大" @click.stop="zoom(zoomStep)">+</button>

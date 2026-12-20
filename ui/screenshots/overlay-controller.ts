@@ -1,5 +1,6 @@
 import { invoke, type Region } from '../shared/tauri';
 import { saveCapture } from '../shared/capture-save';
+import { snapshotBytes, snapshotCanvas } from '../shared/snapshot';
 import { paint, type Mark, type Point, type Rect } from './annotation';
 import { pixelBounds, readLastArea, rememberArea } from './selection';
 
@@ -40,7 +41,7 @@ export function mountOverlay(root: HTMLElement): () => void {
   const loupe = element('loupe');
   const loupeContext = element('loupe-canvas').getContext('2d');
   const toolKeys = { v: 'select', r: 'rect', o: 'ellipse', a: 'arrow', p: 'pen', t: 'text', m: 'pixel', s: 'step', h: 'spotlight' };
-  let image: HTMLImageElement, selection: Rect, preview: Mark;
+  let image: HTMLCanvasElement | HTMLImageElement | null, selection: Rect, preview: Mark;
   let gesture: { type: 'resize' | 'move' | 'new' | 'mark'; edge?: string; start: Point; initial?: Rect; pointerId?: number };
   let lastArea: Rect | null = null;
   let marks: Mark[] = [], undone: Mark[] = [], mode = 'select';
@@ -294,6 +295,13 @@ export function mountOverlay(root: HTMLElement): () => void {
     return new Uint8Array(await blob.arrayBuffer());
   }
 
+  /** 选区的原始像素快照（DPIX）：复制、贴图、继续编辑、长图都走它，不再先编 PNG。 */
+  function snapshot(rect = selection) {
+    render();
+    const { x, y, w, h } = pixelBounds(rect);
+    return snapshotBytes(desktop, x, y, w, h);
+  }
+
   async function run(task) {
     if (busy || gesture) return;
     busy = true;
@@ -338,9 +346,10 @@ export function mountOverlay(root: HTMLElement): () => void {
   function output(command: string) {
     return () => run(async () => {
       if (!selection) return;
+      // 保存要落 PNG 文件；复制、贴图、继续编辑都发像素快照。
       const result = command === 'save_capture'
         ? await saveCapture(await png())
-        : await invoke(command, await png());
+        : await invoke(command, snapshot());
       if (command === 'save_capture' && !result) return;
       recordSelection();
       if (command === 'edit_capture_overlay') clear();
@@ -361,7 +370,7 @@ export function mountOverlay(root: HTMLElement): () => void {
     const right = Math.min(screen.width, Math.round((selection.x + selection.w) / sx));
     const bottom = Math.min(screen.height, Math.round((selection.y + selection.h) / sy));
     if (right - x < 2 || bottom - y < 2) throw new Error('请拖出更大的范围');
-    const bytes = await png({ x: x * sx, y: y * sy, w: (right - x) * sx, h: (bottom - y) * sy });
+    const bytes = snapshot({ x: x * sx, y: y * sy, w: (right - x) * sx, h: (bottom - y) * sy });
     await invoke('set_capture_overlay_region', { region: { x, y, width: right - x, height: bottom - y } });
     await invoke('edit_capture_overlay', bytes);
     recordSelection();
@@ -436,21 +445,13 @@ export function mountOverlay(root: HTMLElement): () => void {
       const bytes = await invoke<ArrayBuffer>('take_capture_overlay');
       if (!bytes.byteLength) return;
       clear();
-      const url = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
-      try {
-        const next = new Image();
-        await new Promise((resolve, reject) => {
-          next.onload = resolve;
-          next.onerror = () => reject(new Error('无法读取屏幕截图'));
-          next.src = url;
-        });
-        image = next;
-        desktop.width = image.naturalWidth;
-        desktop.height = image.naturalHeight;
-        lastArea = readLastArea(desktop.width, desktop.height);
-      } finally {
-        URL.revokeObjectURL(url);
-      }
+      // 后端直接给像素快照（DPIX）：putImageData 画进离屏 canvas，不再解码 PNG。
+      const next = snapshotCanvas(bytes);
+      if (!next) throw new Error('无法读取屏幕截图');
+      image = next;
+      desktop.width = next.width;
+      desktop.height = next.height;
+      lastArea = readLastArea(desktop.width, desktop.height);
       choose('select');
       render();
       showStartHint();

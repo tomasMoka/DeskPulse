@@ -2,7 +2,7 @@
 
 桌面脉搏（DeskPulse）是一款 macOS 和 Windows 桌面应用。界面使用 Vue 3 和 TypeScript，Tauri 2 负责连接前端与 Rust 后端，Objective-C 桥接代码负责调用 macOS 原生 API。
 
-系统设计、进程与窗口边界、平台契约和迁移计划见 [架构设计](docs/ARCHITECTURE.md)。新增设备互传的方案见 [互传架构](docs/DEVICE-HUB-ARCHITECTURE.md)。截图快捷键与延时截图设置见 [截图设置](docs/CAPTURE-SETTINGS.md)，Windows 截图链路见 [Windows 能力](docs/WINDOWS-PARITY.md)，托盘菜单入口见 [托盘菜单](docs/TRAY-MENU.md)，更新红点与一键更新见 [更新提示](docs/UPDATE-BADGE.md)，标题栏配色见 [窗口标题栏](docs/WINDOW-CHROME.md)，可切换的科技感配色与材质 token 见 [主题配色](docs/THEME-PALETTES.md)，按天记录的应用占用与增量口径见 [应用趋势](docs/APP-TRENDS.md)，异常增长阈值与提醒见 [趋势提醒](docs/TREND-ALERTS.md)，Windows 应用清理见 [Windows 应用清理](docs/WINDOWS-CLEANUP.md)，清理结果的统计口径见 [清理结果的空间语义](docs/CLEANUP-RESULT.md)，构建产物盘点见 [构建产物盘点](docs/BUILD-ARTIFACTS.md)，贴图增强见 [贴图增强](docs/PIN-ENHANCEMENTS.md)，系统阈值提醒见 [系统阈值提醒](docs/STATUS-ALERTS.md)，进程操作见 [进程操作](docs/PROCESS-ACTIONS.md)，截图历史见 [截图历史](docs/SHOT-HISTORY.md)。
+系统设计、进程与窗口边界、平台契约和迁移计划见 [架构设计](docs/ARCHITECTURE.md)。新增设备互传的方案见 [互传架构](docs/DEVICE-HUB-ARCHITECTURE.md)。截图快捷键与延时截图设置见 [截图设置](docs/CAPTURE-SETTINGS.md)，Windows 截图链路见 [Windows 能力](docs/WINDOWS-PARITY.md)，托盘菜单入口见 [托盘菜单](docs/TRAY-MENU.md)，更新红点与一键更新见 [更新提示](docs/UPDATE-BADGE.md)，标题栏配色见 [窗口标题栏](docs/WINDOW-CHROME.md)，可切换的科技感配色与材质 token 见 [主题配色](docs/THEME-PALETTES.md)，按天记录的应用占用与增量口径见 [应用趋势](docs/APP-TRENDS.md)，异常增长阈值与提醒见 [趋势提醒](docs/TREND-ALERTS.md)，Windows 应用清理见 [Windows 应用清理](docs/WINDOWS-CLEANUP.md)，清理结果的统计口径见 [清理结果的空间语义](docs/CLEANUP-RESULT.md)，构建产物盘点见 [构建产物盘点](docs/BUILD-ARTIFACTS.md)，贴图增强见 [贴图增强](docs/PIN-ENHANCEMENTS.md)，系统阈值提醒见 [系统阈值提醒](docs/STATUS-ALERTS.md)，进程操作见 [进程操作](docs/PROCESS-ACTIONS.md)，截图历史见 [截图历史](docs/SHOT-HISTORY.md)，截图延迟的排查与快照传输见 [截图延迟](docs/CAPTURE-LATENCY.md)。
 
 ## 常用命令
 
@@ -61,6 +61,7 @@ Windows 构建提供磁盘分析、系统状态、天气、互传、应用清理
 | 主窗口右上角齿轮与 `⌘,` / `Ctrl+,` 键盘入口、设置中心五个分组、托盘「截图」子菜单 | `ui/workspace/SettingsCenter.vue`、`ui/workspace/WorkspaceApp.vue`、`src-tauri/src/status/mod.rs` |
 | 菜单栏弹窗和天气 | `ui/monitor/MonitorApp.vue`、`ui/monitor/WeatherPanel.vue`、`src-tauri/src/status/weather.rs` |
 | 截图工作台、选区覆盖层和贴图窗口 | `ui/screenshots/*App.vue`、`ui/screenshots/*-controller.ts`、`src-tauri/src/capture/mod.rs` |
+| 截图像素快照（DPIX）编解码 | `ui/shared/snapshot.ts`、`src-tauri/src/capture/mod.rs` |
 | 截图设置面板、快捷键与延时配置 | `ui/workspace/SettingsDialog.vue`、`ui/shared/capture-settings.ts`、`src-tauri/src/settings.rs` |
 | Windows 抓屏、剪贴板、全局热键与 OCR | `src-tauri/src/capture/win.rs`、`src-tauri/Cargo.toml` |
 | Windows 传感器（GPU 使用率、温度、风扇、电池、机型） | `src-tauri/src/status/win_sensors.rs` |

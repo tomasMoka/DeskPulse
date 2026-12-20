@@ -45,15 +45,71 @@ extern "C" {
 
 type ImageResult = Result<Vec<u8>, String>;
 
+/// 像素快照在 IPC 上的格式：`DPIX`、宽与高（u32 小端）、随后是 RGBA 像素
+/// （每像素 4 字节、行优先、自上而下）。抓屏结果走这个格式，不再编码成 PNG 再解码。
+const SNAPSHOT_MAGIC: &[u8; 4] = b"DPIX";
+const SNAPSHOT_HEADER: usize = 12;
+/// 与 `validate_image` 同样的上限：4000 万像素、单边 16000。
+const MAX_PIXELS: u64 = 40_000_000;
+const MAX_SIDE: u32 = 16_000;
+
+/// 一次抓屏的原始像素，RGBA、行优先、自上而下。
+#[derive(Clone)]
+pub(crate) struct Snapshot {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Snapshot {
+    fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, String> {
+        if width == 0
+            || height == 0
+            || width > MAX_SIDE
+            || height > MAX_SIDE
+            || u64::from(width) * u64::from(height) > MAX_PIXELS
+        {
+            return Err("图片超过 4000 万像素".into());
+        }
+        if rgba.len() != width as usize * height as usize * 4 {
+            return Err("图片尺寸与像素数不符".into());
+        }
+        Ok(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    /// 传给前端的字节：`DPIX` + 宽高 + 像素。
+    fn wire(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SNAPSHOT_HEADER + self.rgba.len());
+        out.extend_from_slice(SNAPSHOT_MAGIC);
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.rgba);
+        out
+    }
+
+    fn from_wire(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < SNAPSHOT_HEADER || !bytes.starts_with(SNAPSHOT_MAGIC) {
+            return Err("截图数据格式有误".into());
+        }
+        let width = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let height = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        Self::new(width, height, bytes[SNAPSHOT_HEADER..].to_vec())
+    }
+}
+
 pub struct CaptureState {
     busy: AtomicBool,
     shortcut: AtomicBool,
     inbox: Mutex<Option<ImageResult>>,
-    overlay: Mutex<Option<Vec<u8>>>,
+    overlay: Mutex<Option<Snapshot>>,
     restore_editor: AtomicBool,
     overlay_region: Mutex<Option<Region>>,
     scroll_seed: Mutex<Option<Region>>,
-    pins: Mutex<HashMap<String, Vec<u8>>>,
+    pins: Mutex<HashMap<String, Snapshot>>,
     next_pin: AtomicU64,
 }
 
@@ -188,7 +244,12 @@ pub fn capture_display_size() -> Region {
 }
 
 #[cfg(target_os = "macos")]
-fn read_screen(mode: &str, delayed: bool, seconds: u64, region: Option<Region>) -> ImageResult {
+fn read_screen(
+    mode: &str,
+    delayed: bool,
+    seconds: u64,
+    region: Option<Region>,
+) -> Result<Snapshot, String> {
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
     let path = directory.path().join("capture.png");
     let mut process = Command::new("/usr/sbin/screencapture");
@@ -238,16 +299,19 @@ fn read_screen(mode: &str, delayed: bool, seconds: u64, region: Option<Region>) 
             "截图失败。请在系统设置的屏幕录制权限中允许 桌面脉搏；权限变更后重新启动。".into(),
         );
     }
-    read_capture_png(&path)
+    read_capture_snapshot(&path)
 }
 
 #[cfg(windows)]
-fn read_screen(mode: &str, delayed: bool, seconds: u64, region: Option<Region>) -> ImageResult {
+fn read_screen(
+    mode: &str,
+    delayed: bool,
+    seconds: u64,
+    region: Option<Region>,
+) -> Result<Snapshot, String> {
     if !matches!(mode, "display" | "fixed" | "window") {
         return Err("Windows 版暂不支持这种截图方式".into());
     }
-    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let path = directory.path().join("capture.png");
     if delayed {
         std::thread::sleep(Duration::from_secs(seconds));
     } else if mode != "window" {
@@ -266,18 +330,83 @@ fn read_screen(mode: &str, delayed: bool, seconds: u64, region: Option<Region>) 
         };
         win::grab(fixed)?
     };
-    win::write_png(&path, screen.width, screen.height, &screen.rgba)?;
-    read_capture_png(&path)
+    Snapshot::new(screen.width, screen.height, screen.rgba)
 }
 
-fn read_capture_png(path: &std::path::Path) -> ImageResult {
+/// 读一个 PNG 文件并解成像素快照（macOS 的命令行截图与原生写盘都落成 PNG）。
+#[cfg_attr(windows, allow(dead_code))]
+fn read_capture_snapshot(path: &std::path::Path) -> Result<Snapshot, String> {
     let size = fs::metadata(path).map_err(|error| error.to_string())?.len();
     if size > MAX_BYTES as u64 {
         return Err("截图文件超过 75 MB".into());
     }
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    validate_image(&bytes)?;
-    Ok(bytes)
+    decode_png_snapshot(&bytes)
+}
+
+/// PNG 解成 RGBA 快照。只在收到 PNG（历史记录、旧调用方、命令行截图）时用，
+/// 正常抓屏路径不经过这里。
+fn decode_png_snapshot(bytes: &[u8]) -> Result<Snapshot, String> {
+    use std::io::Cursor;
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|error| error.to_string())?;
+    let size = reader.output_buffer_size().ok_or("图片尺寸过大")?;
+    let mut buffer = vec![0u8; size];
+    let info = reader
+        .next_frame(&mut buffer)
+        .map_err(|error| error.to_string())?;
+    let data = &buffer[..info.buffer_size()];
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .chunks_exact(3)
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+            .collect(),
+        png::ColorType::Grayscale => data
+            .iter()
+            .flat_map(|value| [*value, *value, *value, 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => data
+            .chunks_exact(2)
+            .flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]])
+            .collect(),
+        png::ColorType::Indexed => return Err("不支持的图片格式".into()),
+    };
+    Snapshot::new(info.width, info.height, rgba)
+}
+
+/// 把快照编码成 PNG。macOS 剪贴板与截图历史存盘用；压缩选 Fast，够快、体积也不离谱。
+fn encode_png_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, snapshot.width, snapshot.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
+        writer
+            .write_image_data(&snapshot.rgba)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(out)
+}
+
+/// 前端传来的图片：`DPIX` 快照直接收，PNG 解成快照（兼容旧调用方）。
+fn snapshot_from_bytes(bytes: &[u8]) -> Result<Snapshot, String> {
+    if bytes.starts_with(SNAPSHOT_MAGIC) {
+        Snapshot::from_wire(bytes)
+    } else {
+        validate_image(bytes)?;
+        decode_png_snapshot(bytes)
+    }
+}
+
+fn snapshot_from_request(request: &Request<'_>) -> Result<Snapshot, String> {
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err("未收到截图数据".into());
+    };
+    snapshot_from_bytes(bytes)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -296,8 +425,9 @@ impl OverlayCapture {
     }
 }
 
-fn snapshot_overlay(mode: OverlayCapture, seconds: u64) -> ImageResult {
+fn snapshot_overlay(mode: OverlayCapture, seconds: u64) -> Result<Snapshot, String> {
     let pause = match mode {
+        // 隐藏工作台后等合成器把窗口从画面里去掉。
         OverlayCapture::HideEditor => Duration::from_millis(250),
         OverlayCapture::PreserveScreen { delayed: true } => Duration::from_secs(seconds),
         OverlayCapture::PreserveScreen { delayed: false } => Duration::ZERO,
@@ -305,24 +435,23 @@ fn snapshot_overlay(mode: OverlayCapture, seconds: u64) -> ImageResult {
     if !pause.is_zero() {
         std::thread::sleep(pause);
     }
-    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let path = directory.path().join("display.png");
     #[cfg(target_os = "macos")]
     {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = directory.path().join("display.png");
         let native_path =
             CString::new(path.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
         if unsafe { dl_write_display_png(native_path.as_ptr()) } {
-            return read_capture_png(&path);
+            return read_capture_snapshot(&path);
         }
         // Let the system screenshot service present its normal permission handling.
         read_screen("display", false, seconds, None)
     }
     #[cfg(windows)]
     {
-        std::thread::sleep(Duration::from_millis(120));
+        // PreserveScreen 没有隐藏窗口，直接抓；HideEditor 的等待已在上面的 pause 里。
         let screen = win::grab(None)?;
-        win::write_png(&path, screen.width, screen.height, &screen.rgba)?;
-        read_capture_png(&path)
+        Snapshot::new(screen.width, screen.height, screen.rgba)
     }
 }
 
@@ -332,7 +461,7 @@ async fn run_capture(
     delayed: bool,
     from_editor: bool,
     region: Option<Region>,
-) -> ImageResult {
+) -> Result<Snapshot, String> {
     let state = app.state::<CaptureState>();
     if state.busy.swap(true, Ordering::Acquire) {
         return Err("已有截图正在进行".into());
@@ -360,9 +489,8 @@ pub async fn capture_screen(
     delayed: bool,
     region: Option<Region>,
 ) -> Result<Response, String> {
-    run_capture(&app, mode, delayed, true, region)
-        .await
-        .map(Response::new)
+    let snapshot = run_capture(&app, mode, delayed, true, region).await?;
+    Ok(Response::new(snapshot.wire()))
 }
 
 fn overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
@@ -435,7 +563,7 @@ async fn select_on_screen(app: AppHandle, mode: OverlayCapture) -> Result<(), St
         .await
         .map_err(|error| error.to_string())
         .and_then(|result| result);
-    let shown = result.and_then(|bytes| {
+    let shown = result.and_then(|snapshot| {
         if !hide_first {
             hide_editor()?;
         }
@@ -445,7 +573,7 @@ async fn select_on_screen(app: AppHandle, mode: OverlayCapture) -> Result<(), St
         window
             .set_size(*monitor.size())
             .map_err(|error| error.to_string())?;
-        *state.overlay.lock().map_err(|error| error.to_string())? = Some(bytes);
+        *state.overlay.lock().map_err(|error| error.to_string())? = Some(snapshot);
         state.restore_editor.store(restore, Ordering::Relaxed);
         let (send, receive) = tauri::async_runtime::channel(1);
         let app_window = window.clone();
@@ -499,7 +627,9 @@ pub fn take_capture_overlay(
         .lock()
         .map_err(|error| error.to_string())?
         .take();
-    Ok(Response::new(image.unwrap_or_default()))
+    Ok(Response::new(
+        image.map(|snapshot| snapshot.wire()).unwrap_or_default(),
+    ))
 }
 
 #[tauri::command]
@@ -540,7 +670,7 @@ pub fn edit_capture_overlay(
     window: WebviewWindow,
     request: Request<'_>,
 ) -> Result<(), String> {
-    let bytes = image_from_request(&request)?;
+    let snapshot = snapshot_from_request(&request)?;
     let state = app.state::<CaptureState>();
     let region = state
         .overlay_region
@@ -548,7 +678,7 @@ pub fn edit_capture_overlay(
         .map_err(|error| error.to_string())?
         .take();
     dismiss_capture_overlay(&app, window, false)?;
-    send_to_editor(&app, Ok(bytes), region)
+    send_to_editor(&app, Ok(snapshot.wire()), region)
 }
 
 #[tauri::command]
@@ -806,15 +936,19 @@ pub async fn recognize_capture(request: Request<'_>) -> Result<String, String> {
 
 #[tauri::command]
 pub async fn copy_capture(app: AppHandle, request: Request<'_>) -> Result<(), String> {
-    let bytes = image_from_request(&request)?;
-    copy_bytes(app.clone(), bytes.clone()).await?;
-    record_shot(&app, &bytes, "copy");
+    let snapshot = snapshot_from_request(&request)?;
+    let record = snapshot.clone();
+    copy_snapshot(app.clone(), snapshot).await?;
+    record_shot(&app, ShotImage::Pixels(record), "copy");
     Ok(())
 }
 
-async fn copy_bytes(app: AppHandle, bytes: Vec<u8>) -> Result<(), String> {
+/// 把 RGBA 快照写进剪贴板。Windows 直接从像素拼 CF_DIB，不经 PNG；
+/// macOS 的剪贴板走 PNG 数据，由快照编码一次。
+async fn copy_snapshot(app: AppHandle, snapshot: Snapshot) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
+        let bytes = encode_png_snapshot(&snapshot)?;
         copy_on_main(app, move || unsafe {
             dl_copy_image(bytes.as_ptr(), bytes.len())
         })
@@ -823,10 +957,17 @@ async fn copy_bytes(app: AppHandle, bytes: Vec<u8>) -> Result<(), String> {
     #[cfg(windows)]
     {
         let _ = app;
-        tauri::async_runtime::spawn_blocking(move || win::copy_image(&bytes))
-            .await
-            .map_err(|error| error.to_string())?
+        tauri::async_runtime::spawn_blocking(move || {
+            win::copy_rgba(snapshot.width, snapshot.height, &snapshot.rgba)
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
+}
+
+/// 把 PNG 字节解成快照再进剪贴板（保存后的自动复制、最近截图的「复制」用）。
+async fn copy_png(app: AppHandle, bytes: Vec<u8>) -> Result<(), String> {
+    copy_snapshot(app, decode_png_snapshot(&bytes)?).await
 }
 
 #[tauri::command]
@@ -983,9 +1124,9 @@ pub async fn save_capture(
     .map_err(|error| error.to_string())??;
     let (bytes, path) = bytes;
 
-    record_shot(&app, &bytes, "save");
+    record_shot(&app, ShotImage::Png(bytes.clone()), "save");
     if output.auto_copy {
-        if let Err(error) = copy_bytes(app.clone(), bytes).await {
+        if let Err(error) = copy_png(app.clone(), bytes).await {
             log::warn!("保存后复制图片失败：{error}");
         }
     }
@@ -997,16 +1138,16 @@ pub async fn save_capture(
 fn open_pin_window(
     app: &AppHandle,
     state: &CaptureState,
-    bytes: Vec<u8>,
+    snapshot: Snapshot,
 ) -> Result<String, String> {
-    let (width, height) = validate_image(&bytes)?;
+    let (width, height) = (snapshot.width, snapshot.height);
     let id = state.next_pin.fetch_add(1, Ordering::Relaxed);
     let label = format!("pin-{id}");
     state
         .pins
         .lock()
         .map_err(|error| error.to_string())?
-        .insert(label.clone(), bytes);
+        .insert(label.clone(), snapshot);
     let scale = (600.0 / f64::from(width))
         .min(440.0 / f64::from(height))
         .min(1.0);
@@ -1035,7 +1176,16 @@ fn open_pin_window(
 
 /// 把一次截图输出记进历史。失败只记日志，不影响截图本身。
 /// 设置里没打开「保留最近截图」时直接跳过。
-fn record_shot(app: &AppHandle, bytes: &[u8], source: &str) {
+enum ShotImage {
+    /// 保存路径本来就要落一份 PNG，直接给这份字节。
+    Png(Vec<u8>),
+    /// 复制 / 贴图路径拿到的是像素快照。
+    Pixels(Snapshot),
+}
+
+/// 记一次截图历史。设置里没打开「保留最近截图」时直接跳过；
+/// 打开时也一律丢到后台线程：编码 PNG、写盘、做缩略图都不挡截图本身。
+fn record_shot(app: &AppHandle, image: ShotImage, source: &str) {
     let enabled = app
         .state::<crate::settings::SettingsState>()
         .snapshot()
@@ -1044,15 +1194,34 @@ fn record_shot(app: &AppHandle, bytes: &[u8], source: &str) {
     if !enabled {
         return;
     }
-    let Ok((width, height)) = validate_image(bytes) else {
-        return;
-    };
     let Ok(dir) = crate::data_dir(app) else {
         return;
     };
-    if let Err(error) = crate::shots::record(&dir, bytes, width, height, source) {
-        log::warn!("写入截图历史失败：{error}");
-    }
+    let source = source.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (png, width, height) = match image {
+            ShotImage::Png(bytes) => match validate_image(&bytes) {
+                Ok((width, height)) => (bytes, width, height),
+                Err(error) => {
+                    log::warn!("写入截图历史失败：{error}");
+                    return;
+                }
+            },
+            ShotImage::Pixels(snapshot) => {
+                let (width, height) = (snapshot.width, snapshot.height);
+                match encode_png_snapshot(&snapshot) {
+                    Ok(png) => (png, width, height),
+                    Err(error) => {
+                        log::warn!("写入截图历史失败：{error}");
+                        return;
+                    }
+                }
+            }
+        };
+        if let Err(error) = crate::shots::record(&dir, &png, width, height, &source) {
+            log::warn!("写入截图历史失败：{error}");
+        }
+    });
 }
 
 #[tauri::command]
@@ -1061,10 +1230,10 @@ pub async fn pin_capture(
     state: State<'_, CaptureState>,
     request: Request<'_>,
 ) -> Result<(), String> {
-    let bytes = image_from_request(&request)?;
-    let record = bytes.clone();
-    open_pin_window(&app, &state, bytes)?;
-    record_shot(&app, &record, "pin");
+    let snapshot = snapshot_from_request(&request)?;
+    let record = snapshot.clone();
+    open_pin_window(&app, &state, snapshot)?;
+    record_shot(&app, ShotImage::Pixels(record), "pin");
     Ok(())
 }
 
@@ -1088,14 +1257,15 @@ pub async fn shot_pin(
 ) -> Result<(), String> {
     let dir = crate::data_dir(&app)?;
     let bytes = crate::shots::image(&dir, &id)?;
-    open_pin_window(&app, &state, bytes).map(|_| ())
+    let snapshot = decode_png_snapshot(&bytes)?;
+    open_pin_window(&app, &state, snapshot).map(|_| ())
 }
 
 #[tauri::command]
 pub async fn shot_copy(app: AppHandle, id: String) -> Result<(), String> {
     let dir = crate::data_dir(&app)?;
     let bytes = crate::shots::image(&dir, &id)?;
-    copy_bytes(app, bytes).await
+    copy_png(app, bytes).await
 }
 
 #[tauri::command]
@@ -1128,7 +1298,7 @@ pub fn take_pin(window: WebviewWindow, state: State<'_, CaptureState>) -> Result
         .lock()
         .map_err(|error| error.to_string())?
         .remove(window.label())
-        .map(Response::new)
+        .map(|snapshot| Response::new(snapshot.wire()))
         .ok_or_else(|| "贴图内容已读取".into())
 }
 
@@ -1235,9 +1405,10 @@ mod tests {
         let screen = win::grab(Some((0, 0, 32, 24))).expect("截屏失败");
         win::write_png(&path, screen.width, screen.height, &screen.rgba).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        let (width, height, rgba) = win::decode_rgba(&bytes).unwrap();
-        assert_eq!((width, height), (32, 24));
-        assert_eq!(rgba.len(), 32 * 24 * 4);
+        let snapshot = decode_png_snapshot(&bytes).unwrap();
+        assert_eq!((snapshot.width, snapshot.height), (32, 24));
+        assert_eq!(snapshot.rgba.len(), 32 * 24 * 4);
+        assert_eq!(snapshot.rgba, screen.rgba, "PNG 往返后像素一致");
     }
 
     #[cfg(windows)]
@@ -1369,5 +1540,97 @@ mod tests {
             OverlayCapture::PreserveScreen { delayed: true }
         );
         assert!(OverlayCapture::for_window("capture-overlay", false).is_err());
+    }
+
+    fn sample_snapshot(width: u32, height: u32) -> Snapshot {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for index in 0..(width * height) {
+            rgba.extend_from_slice(&[(index % 251) as u8, (index % 113) as u8, 0x80, 0xff]);
+        }
+        Snapshot::new(width, height, rgba).unwrap()
+    }
+
+    #[test]
+    fn snapshot_wire_round_trips_and_rejects_bad_input() {
+        let snapshot = sample_snapshot(7, 5);
+        let wire = snapshot.wire();
+        assert_eq!(&wire[..4], b"DPIX");
+        assert_eq!(wire.len(), SNAPSHOT_HEADER + 7 * 5 * 4);
+        let back = Snapshot::from_wire(&wire).unwrap();
+        assert_eq!((back.width, back.height), (7, 5));
+        assert_eq!(back.rgba, snapshot.rgba);
+
+        // 魔数不对、长度不够、像素数与宽高不符都要拒收。
+        assert!(Snapshot::from_wire(b"NOPE1234567890").is_err());
+        assert!(Snapshot::from_wire(b"DPIX").is_err());
+        let mut short = wire.clone();
+        short.pop();
+        assert!(Snapshot::from_wire(&short).is_err());
+        // 0 宽 / 超上限的尺寸。
+        let mut zero = wire.clone();
+        zero[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(Snapshot::from_wire(&zero).is_err());
+        let mut huge = Vec::with_capacity(SNAPSHOT_HEADER);
+        huge.extend_from_slice(SNAPSHOT_MAGIC);
+        huge.extend_from_slice(&20_000u32.to_le_bytes());
+        huge.extend_from_slice(&20_000u32.to_le_bytes());
+        assert!(Snapshot::from_wire(&huge).is_err());
+    }
+
+    #[test]
+    fn png_encodes_and_decodes_through_snapshots() {
+        let snapshot = sample_snapshot(9, 4);
+        let png = encode_png_snapshot(&snapshot).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let back = decode_png_snapshot(&png).unwrap();
+        assert_eq!((back.width, back.height), (9, 4));
+        assert_eq!(back.rgba, snapshot.rgba);
+    }
+
+    #[test]
+    fn snapshot_from_bytes_accepts_pixels_and_png_but_not_garbage() {
+        let snapshot = sample_snapshot(4, 3);
+        // 前端新格式：DPIX 快照，不走解码。
+        let from_wire = snapshot_from_bytes(&snapshot.wire()).unwrap();
+        assert_eq!(from_wire.rgba, snapshot.rgba);
+        // 旧格式 / 历史路径：PNG 也能收。
+        let png = encode_png_snapshot(&snapshot).unwrap();
+        let from_png = snapshot_from_bytes(&png).unwrap();
+        assert_eq!(from_png.rgba, snapshot.rgba);
+        // 既不是 DPIX 也不是合法 PNG 的垃圾数据。
+        assert!(snapshot_from_bytes(b"not an image at all").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "手动计时：cargo test --bin disklens timing_bench -- --ignored --nocapture"]
+    fn timing_bench() {
+        use std::time::Instant;
+        let started = Instant::now();
+        let screen = win::grab(None).expect("截屏失败");
+        let snapshot = Snapshot::new(screen.width, screen.height, screen.rgba).unwrap();
+        println!(
+            "grab {}×{}：{} ms（含 B/R 互换）",
+            snapshot.width,
+            snapshot.height,
+            started.elapsed().as_millis()
+        );
+        let started = Instant::now();
+        let wire = snapshot.wire();
+        println!(
+            "wire {} MB / {} ms",
+            wire.len() / (1024 * 1024),
+            started.elapsed().as_millis()
+        );
+        let started = Instant::now();
+        let png = encode_png_snapshot(&snapshot).unwrap();
+        println!(
+            "encode_png_snapshot {} KB / {} ms",
+            png.len() / 1024,
+            started.elapsed().as_millis()
+        );
+        let started = Instant::now();
+        let _ = decode_png_snapshot(&png).unwrap();
+        println!("decode_png_snapshot {} ms", started.elapsed().as_millis());
     }
 }

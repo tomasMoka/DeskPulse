@@ -2,7 +2,6 @@
 
 use std::{
     ffi::c_void,
-    path::Path,
     sync::{
         atomic::{AtomicU32, Ordering},
         mpsc, Mutex, Once,
@@ -295,14 +294,34 @@ fn capture_rect(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<u8>, Stri
         if lines != height as i32 {
             return Err("截屏失败，请重试".into());
         }
-        for pixel in buffer.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
+        swap_red_blue(&mut buffer);
         Ok(buffer)
     }
 }
 
-pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+/// GDI 的 32 位 DIB 是 BGRX，画布要 RGBA：按 u32 一次换 R 与 B。
+/// 逐像素 `swap(0, 2)` 在开发构建里全屏要 ~360 ms，这个写法 ~30 ms。
+fn swap_red_blue(pixels: &mut [u8]) {
+    debug_assert!(pixels.len().is_multiple_of(4));
+    // SAFETY: 长度按 4 字节对齐检查过；u32 对齐由 Vec 分配保证（至少 4 字节对齐）。
+    let words = unsafe {
+        std::slice::from_raw_parts_mut(pixels.as_mut_ptr() as *mut u32, pixels.len() / 4)
+    };
+    for word in words.iter_mut() {
+        let value = *word;
+        *word =
+            (value & 0xFF00_FF00) | ((value & 0x00FF_0000) >> 16) | ((value & 0x0000_00FF) << 16);
+    }
+}
+
+/// 只给测试与手工排查用：正常抓屏路径不再落 PNG。
+#[cfg(test)]
+pub fn write_png(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), String> {
     let file = std::fs::File::create(path).map_err(|error| error.to_string())?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     encoder.set_color(png::ColorType::Rgba);
@@ -313,12 +332,16 @@ pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()
         .map_err(|error| error.to_string())
 }
 
-pub fn copy_image(bytes: &[u8]) -> Result<(), String> {
-    let (width, height, rgba) = decode_rgba(bytes)?;
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+/// 把 RGBA（行优先、自上而下）写进剪贴板（CF_DIB）。
+pub fn copy_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    if width == 0
+        || height == 0
+        || u64::from(width) * u64::from(height) > MAX_PIXELS
+        || rgba.len() != width as usize * height as usize * 4
+    {
         return Err("图片尺寸无效".into());
     }
-    let dib = dib_from_rgba(width, height, &rgba);
+    let dib = dib_from_rgba(width, height, rgba);
     set_clipboard(u32::from(CF_DIB), &dib)
 }
 
@@ -480,35 +503,6 @@ fn ocr_engine_text(bytes: &[u8]) -> windows::core::Result<String> {
     Ok(text.trim().to_owned())
 }
 
-pub fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND);
-    let mut reader = decoder.read_info().map_err(|error| error.to_string())?;
-    let size = reader.output_buffer_size().ok_or("图片尺寸过大")?;
-    let mut buffer = vec![0u8; size];
-    let info = reader
-        .next_frame(&mut buffer)
-        .map_err(|error| error.to_string())?;
-    let data = &buffer[..info.buffer_size()];
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => data.to_vec(),
-        png::ColorType::Rgb => data
-            .chunks_exact(3)
-            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
-            .collect(),
-        png::ColorType::Grayscale => data
-            .iter()
-            .flat_map(|value| [*value, *value, *value, 255])
-            .collect(),
-        png::ColorType::GrayscaleAlpha => data
-            .chunks_exact(2)
-            .flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]])
-            .collect(),
-        png::ColorType::Indexed => return Err("不支持的图片格式".into()),
-    };
-    Ok((info.width, info.height, rgba))
-}
-
 fn dib_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let stride = width as usize * 4;
     let mut dib = Vec::with_capacity(40 + stride * height as usize);
@@ -523,11 +517,21 @@ fn dib_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     dib.extend_from_slice(&2835i32.to_le_bytes());
     dib.extend_from_slice(&0u32.to_le_bytes());
     dib.extend_from_slice(&0u32.to_le_bytes());
+    // CF_DIB 是自下而上：先按行倒序整行拷贝，再统一换 R/B（一次 u32 循环）。
     for row in (0..height as usize).rev() {
         let start = row * stride;
-        for pixel in rgba[start..start + stride].chunks_exact(4) {
-            dib.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3].max(1)]);
-        }
+        dib.extend_from_slice(&rgba[start..start + stride]);
+    }
+    let pixels = &mut dib[40..];
+    let words = unsafe {
+        std::slice::from_raw_parts_mut(pixels.as_mut_ptr() as *mut u32, pixels.len() / 4)
+    };
+    for word in words.iter_mut() {
+        let value = *word;
+        let swapped =
+            (value & 0xFF00_FF00) | ((value & 0x00FF_0000) >> 16) | ((value & 0x0000_00FF) << 16);
+        // 剪贴板图片一律不透明（第 4 字节是 alpha）。
+        *word = swapped | 0xFF00_0000;
     }
     dib
 }
@@ -784,4 +788,37 @@ pub fn vkcode(code: &str) -> Option<u32> {
         "Slash" => 0xBF,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_red_blue_exchanges_the_r_and_b_channels() {
+        let mut pixels = vec![10, 20, 30, 255, 1, 2, 3, 4];
+        swap_red_blue(&mut pixels);
+        assert_eq!(pixels, vec![30, 20, 10, 255, 3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn dib_rows_are_bottom_up_and_channels_swapped() {
+        // 2×2：第一行红、绿，第二行蓝、白。
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, // 顶行
+            0, 0, 255, 255, 255, 255, 255, 0, // 底行（alpha 0 也要变不透明）
+        ];
+        let dib = dib_from_rgba(2, 2, &rgba);
+        assert_eq!(dib.len(), 40 + 2 * 2 * 4);
+        // 头：40 字节、宽 2、高 2、1 平面、32 位、BI_RGB。
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        // 底行先写：蓝 → BGRA(255,0,0,255)；白 → (255,255,255,255)。
+        assert_eq!(&dib[40..48], &[255, 0, 0, 255, 255, 255, 255, 255]);
+        // 顶行：红 → (0,0,255,255)；绿 → (0,255,0,255)。
+        assert_eq!(&dib[48..56], &[0, 0, 255, 255, 0, 255, 0, 255]);
+    }
 }

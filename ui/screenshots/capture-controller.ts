@@ -5,6 +5,7 @@ import {
 } from '../shared/capture-settings';
 import { box, dim, paint, type Mark } from './annotation';
 import { findOverlapRows } from './stitch';
+import { snapshotBytes, snapshotCanvas } from '../shared/snapshot';
 
 interface Controls {
   'import': HTMLButtonElement;
@@ -48,7 +49,7 @@ export function mountWorkbench(root: HTMLElement): () => void {
   let delaySeconds = 3;
   let region: Region;
   let pendingScrollFrame: HTMLImageElement | HTMLCanvasElement | undefined;
-  let regionReference: { screen: Region; image: HTMLImageElement; previous: {
+  let regionReference: { screen: Region; image: HTMLImageElement | HTMLCanvasElement; previous: {
     base: HTMLCanvasElement; actions: Mark[]; undone: Mark[]; region: Region
   }};
 
@@ -363,9 +364,14 @@ export function mountWorkbench(root: HTMLElement): () => void {
     }
   }
 
+  /** 后端给的是像素快照（DPIX）；PNG（旧数据、导入图片）仍走 <img> 解码。 */
+  async function bytesImage(bytes: ArrayBuffer): Promise<HTMLImageElement | HTMLCanvasElement> {
+    const snapshot = snapshotCanvas(bytes);
+    return snapshot ?? decode(new Blob([bytes], { type: 'image/png' }));
+  }
+
   async function acceptBytes(bytes: ArrayBuffer, mode: string) {
-    const image = await decode(new Blob([bytes], { type: 'image/png' }));
-    assemble(image, mode);
+    assemble(await bytesImage(bytes), mode);
   }
 
   root.querySelectorAll<HTMLButtonElement>('[data-capture]').forEach(button => {
@@ -405,7 +411,7 @@ export function mountWorkbench(root: HTMLElement): () => void {
     if (!screen.width || !screen.height) throw new Error('无法读取主屏幕尺寸');
     status('正在截取主屏幕供框选…');
     const bytes = await call<ArrayBuffer>('capture_screen', { mode: 'display', delayed: false });
-    const image = await decode(new Blob([bytes], { type: 'image/png' }));
+    const image = await bytesImage(bytes);
     regionReference = { screen, image, previous: { base, actions, undone, region } };
     base = bitmap(image);
     actions = [];
@@ -453,8 +459,17 @@ export function mountWorkbench(root: HTMLElement): () => void {
     return new Uint8Array(await blob.arrayBuffer());
   }
 
+  /** 裁剪后的原始像素快照（DPIX），复制与贴图走它，不再编 PNG。 */
+  function snapshot() {
+    render(false);
+    const crop = currentCrop();
+    const bytes = snapshotBytes(canvas, crop.x, crop.y, crop.w, crop.h);
+    render();
+    return bytes;
+  }
+
   node('copy').onclick = () => run(async () => {
-    await call('copy_capture', await png());
+    await call('copy_capture', snapshot());
     status('图片已复制');
   });
   node('save').onclick = () => run(async () => {
@@ -462,7 +477,7 @@ export function mountWorkbench(root: HTMLElement): () => void {
     status(saved ? 'PNG 已保存：' + saved : '已取消保存');
   });
   node('pin').onclick = () => run(async () => {
-    await call('pin_capture', await png());
+    await call('pin_capture', snapshot());
     status('已创建置顶贴图');
   });
   node('ocr').onclick = () => run(async () => {
