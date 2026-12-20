@@ -9,6 +9,7 @@ mod lifecycle;
 mod scan;
 #[cfg(any(target_os = "macos", windows))]
 mod settings;
+mod shots;
 mod status;
 mod store;
 mod trends;
@@ -1493,6 +1494,7 @@ macro_rules! handler {
             settings::pick_save_directory,
             settings::save_trends_setting,
             settings::save_status_alert,
+            settings::save_shots_setting,
             scan_folder,
             scan_progress,
             scan_children,
@@ -1714,6 +1716,13 @@ fn main() {
         capture::zoom_pin,
         capture::pin_click_through,
         capture::close_pin,
+        capture::shot_history,
+        capture::shot_thumb,
+        capture::shot_pin,
+        capture::shot_copy,
+        capture::shot_delete,
+        capture::shot_clear,
+        capture::shot_reveal,
         status::quit_process,
         status::reveal_process
     ]);

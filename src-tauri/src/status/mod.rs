@@ -624,7 +624,7 @@ fn tray_tooltip(available: bool) -> &'static str {
     }
 }
 
-/// 托盘只放「动作」：打开、截图子菜单、应用趋势、设置、退出。
+/// 托盘只放「动作」：打开、截图子菜单、应用趋势、最近截图、设置、退出。
 /// 主题、更新、截图参数都收进主窗口的设置中心，不再在托盘里各占一行。
 fn build_menu(app: &AppHandle, seconds: u64) -> tauri::Result<Menu<tauri::Wry>> {
     let open = MenuItem::with_id(app, "open", "打开 桌面脉搏", true, None::<&str>)?;
@@ -640,8 +640,9 @@ fn build_menu(app: &AppHandle, seconds: u64) -> tauri::Result<Menu<tauri::Wry>> 
     )?;
     let capture = Submenu::with_items(app, "截图", true, &[&quick, &delayed, &workbench])?;
     let trends = MenuItem::with_id(app, "trends", "应用趋势…", true, None::<&str>)?;
+    let shots = MenuItem::with_id(app, "shots", "最近截图…", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "设置…", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &capture, &trends, &settings, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &capture, &trends, &shots, &settings, &quit])?;
     Ok(menu)
 }
 
@@ -713,6 +714,7 @@ pub fn setup(app: &AppHandle, delay_seconds: u64) -> tauri::Result<()> {
             "menu-capture" => crate::capture::quick_capture(app.clone(), true),
             "settings" => open_main_panel(app, "disklens-open-settings"),
             "trends" => open_main_panel(app, "disklens-open-trends"),
+            "shots" => open_main_panel(app, "disklens-open-shots"),
             "quit" => app.exit(0),
             _ => {}
         })

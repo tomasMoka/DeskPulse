@@ -6,7 +6,7 @@ import { version } from '../../package.json';
 import { getHubSnapshot, stopHubService } from '../shared/device-hub/client';
 import {
   defaultShortcut, delayRange, isModifierKey, isSupportedCode, keyLabel, modifierHint, readCaptureSettings,
-  saveDelay, saveOutput, saveShortcut, saveStatusAlert, saveTrends, shortcutLabel, statusAlertRange,
+  saveDelay, saveOutput, saveShots, saveShortcut, saveStatusAlert, saveTrends, shortcutLabel, statusAlertRange,
   trendRange, trendWindows,
   type CaptureSettings, type OutputSetting, type ShortcutSetting, type StatusAlertSetting,
   type TrendsSetting,
@@ -50,6 +50,7 @@ const settings = ref<CaptureSettings>({
   output: { directory: '', template: 'DeskPulse-{date}-{time}', auto_copy: false, auto_save: false },
   trends: { alert: true, notify: false, threshold_gb: 5, window_days: 7 },
   status_alert: { enabled: false, memory_percent: 85, disk_percent: 90 },
+  shots: { enabled: false },
 });
 const threshold = ref(settings.value.trends.threshold_gb);
 const memoryThreshold = ref(settings.value.status_alert.memory_percent);
@@ -263,6 +264,19 @@ function toggleAutoCopy(event: Event): void {
   const checked_ = (event.target as HTMLInputElement).checked;
   void saveOutputSettings({ ...settings.value.output, auto_copy: checked_ },
     checked_ ? '保存后会自动复制到剪贴板' : '保存后不再自动复制');
+}
+
+async function toggleShots(event: Event): Promise<void> {
+  const enabled = (event.target as HTMLInputElement).checked;
+  busy.value = true;
+  try {
+    sync(await saveShots({ enabled }));
+    announce(enabled ? '已打开：之后的截图会留在「最近截图」里' : '已关闭：之后的截图不再记入最近截图');
+  } catch (reason) {
+    announce(errorText(reason));
+  } finally {
+    busy.value = false;
+  }
 }
 
 async function saveTrendSettings(next: TrendsSetting, note: string): Promise<void> {
@@ -537,6 +551,13 @@ defineExpose({ open });
                 :disabled="busy" @change="toggleAutoCopy"> 保存后复制到剪贴板</label>
             </div>
             <p class="settings-hint">模板支持 {date} 与 {time}，同名文件会自动追加 -2、-3，不会覆盖。</p>
+
+            <p class="settings-note">截图历史</p>
+            <div class="settings-row">
+              <label class="settings-toggle"><input id="shots-enabled" type="checkbox" :checked="settings.shots.enabled"
+                :disabled="busy" @change="toggleShots"> 保留最近截图（最多 50 张）</label>
+            </div>
+            <p class="settings-hint">打开后，每次保存、复制或贴图都会在主窗口「最近截图」页留一份原图与缩略图，只存在本机；关闭后不再记新截图，已有记录仍可查看。</p>
 
             <p class="settings-note">入口</p>
             <ul class="settings-entry-list" aria-label="截图入口">

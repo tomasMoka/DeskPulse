@@ -44,12 +44,18 @@ export interface StatusAlertSetting {
   disk_percent: number;
 }
 
+/** 截图历史：默认关闭，打开后每次保存、复制或贴图都记一条（最多 50 条）。 */
+export interface ShotsSetting {
+  enabled: boolean;
+}
+
 export interface CaptureSettings {
   shortcut: ShortcutSetting;
   delay: DelaySetting;
   output: OutputSetting;
   trends: TrendsSetting;
   status_alert: StatusAlertSetting;
+  shots: ShotsSetting;
 }
 
 export const defaultShortcut: ShortcutSetting = {
@@ -81,12 +87,15 @@ export const defaultStatusAlert: StatusAlertSetting = {
   disk_percent: 90,
 };
 
+export const defaultShots: ShotsSetting = { enabled: false };
+
 export const defaultSettings: CaptureSettings = {
   shortcut: defaultShortcut,
   delay: { enabled: false, seconds: 3 },
   output: defaultOutput,
   trends: defaultTrends,
   status_alert: defaultStatusAlert,
+  shots: defaultShots,
 };
 
 /** 阈值与窗口的合法范围；后端 save_trends_setting 仍是最终校验方。 */
@@ -192,6 +201,7 @@ function normalize(value: Partial<CaptureSettings> | null | undefined): CaptureS
       memory_percent: percent(statusAlert.memory_percent, defaultStatusAlert.memory_percent),
       disk_percent: percent(statusAlert.disk_percent, defaultStatusAlert.disk_percent),
     },
+    shots: { enabled: !!value?.shots?.enabled },
   };
 }
 
@@ -229,6 +239,12 @@ export async function saveStatusAlert(alert: StatusAlertSetting): Promise<Captur
 
 export async function saveOutput(output: OutputSetting): Promise<CaptureSettings> {
   await invoke('save_capture_output', { output });
+  broadcast();
+  return readCaptureSettings();
+}
+
+export async function saveShots(shots: ShotsSetting): Promise<CaptureSettings> {
+  await invoke('save_shots_setting', { shots });
   broadcast();
   return readCaptureSettings();
 }

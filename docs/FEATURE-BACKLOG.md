@@ -29,7 +29,7 @@ AIGC:
 | F2 | Windows 窗口截图 ✅ 已实现 | 高 | 中 | P1 |
 | F3 | Windows OCR ✅ 已实现 | 中 | 中 | P1 |
 | F4 | Windows 应用清理 ✅ 首版已实现 | 高 | 大 | P1 |
-| F5 | 截图历史 / 最近截图 | 中 | 中 | P1 |
+| F5 | 截图历史 / 最近截图 ✅ 已实现 | 中 | 中 | P1 |
 | F6 | 贴图增强（缩放、透明度、点击穿透） ✅ 已实现 | 中 | 中 | P1 |
 | C1 | Windows GPU 与风扇转速 ✅ 已实现 | 中 | 大 | P2 |
 | C2 | 状态阈值提醒 ✅ 首版已实现（内存 / 启动卷） | 中 | 中 | P2 |
@@ -117,7 +117,9 @@ AIGC:
 - 现状：`main.rs:1198` 的 `has_native_tools()` 只在 macOS 为真，`WorkspaceApp.vue:769` 据此隐藏「应用清理」整页；`scan/cache_rules.rs` 的 9 组规则全部指向 `~/Library/Caches` 这类 macOS 路径。
 - 建议：抽一层「缓存根目录」抽象（macOS 走 Library，Windows 走 `%LOCALAPPDATA%` / `%APPDATA%` / `%TEMP%`），规则表加平台字段；清理仍走现有「移动到回收站 + 身份校验」流程。工作量最大但价值最高 —— 这是 Windows 用户目前完全用不到的主功能。
 
-### F5 截图历史
+### F5 截图历史 ✅ 已实现
+
+> 落地：新增 `shots.rs`（`app_data_dir()/shots/` 存原图、缩略图与 `shots.json`，最多 50 条、合计 200 MB，损坏或版本不识别时拒写）；设置中心「截图 → 截图历史」的「保留最近截图」默认关闭，打开后 `save_capture` / `copy_capture` / `pin_capture` 成功后各记一条来源；命令 `shot_history` / `shot_thumb` / `shot_pin` / `shot_copy` / `shot_delete` / `shot_clear` / `shot_reveal` 与 `save_shots_setting`；托盘「最近截图…」派发 `disklens-open-shots`，主窗口新增「最近截图」页（横向缩略图条，支持重新贴图 / 复制 / 在文件夹中显示 / 删除 / 清空历史），详见 [截图历史](SHOT-HISTORY.md)。
 
 - 现状：`src-tauri/src/store.rs` 只持久化清理历史（50 条）与自定义目录，截图产物不落地，一旦关掉工作台就找不回来。
 - 建议：每次输出（保存 / 复制 / 贴图）都写一份缩略图到 `app_data_dir()/shots/`，保留最近 50 张；托盘菜单加「最近截图」，主窗口加一个横向缩略图条，支持「重新贴图 / 复制 / 在文件夹中显示 / 删除」。

@@ -806,7 +806,10 @@ pub async fn recognize_capture(request: Request<'_>) -> Result<String, String> {
 
 #[tauri::command]
 pub async fn copy_capture(app: AppHandle, request: Request<'_>) -> Result<(), String> {
-    copy_bytes(app, image_from_request(&request)?).await
+    let bytes = image_from_request(&request)?;
+    copy_bytes(app.clone(), bytes.clone()).await?;
+    record_shot(&app, &bytes, "copy");
+    Ok(())
 }
 
 async fn copy_bytes(app: AppHandle, bytes: Vec<u8>) -> Result<(), String> {
@@ -980,6 +983,7 @@ pub async fn save_capture(
     .map_err(|error| error.to_string())??;
     let (bytes, path) = bytes;
 
+    record_shot(&app, &bytes, "save");
     if output.auto_copy {
         if let Err(error) = copy_bytes(app.clone(), bytes).await {
             log::warn!("保存后复制图片失败：{error}");
@@ -989,13 +993,12 @@ pub async fn save_capture(
     Ok(Some(path.to_string_lossy().into_owned()))
 }
 
-#[tauri::command]
-pub async fn pin_capture(
-    app: AppHandle,
-    state: State<'_, CaptureState>,
-    request: Request<'_>,
-) -> Result<(), String> {
-    let bytes = image_from_request(&request)?;
+/// 建一张贴图窗口。`pin_capture` 与「最近截图」的「重新贴图」共用这一份。
+fn open_pin_window(
+    app: &AppHandle,
+    state: &CaptureState,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
     let (width, height) = validate_image(&bytes)?;
     let id = state.next_pin.fetch_add(1, Ordering::Relaxed);
     let label = format!("pin-{id}");
@@ -1008,7 +1011,7 @@ pub async fn pin_capture(
         .min(440.0 / f64::from(height))
         .min(1.0);
     let result =
-        WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("screenshots/pin.html".into()))
+        WebviewWindowBuilder::new(app, &label, WebviewUrl::App("screenshots/pin.html".into()))
             .title("桌面脉搏 贴图")
             .inner_size(
                 (f64::from(width) * scale).max(170.0),
@@ -1026,8 +1029,93 @@ pub async fn pin_capture(
         log::warn!("贴图窗口 {label} 创建失败：{error}");
         return Err(error.to_string());
     }
-    log::info!("贴图窗口 {} 已创建", label);
+    log::info!("贴图窗口 {label} 已创建");
+    Ok(label)
+}
+
+/// 把一次截图输出记进历史。失败只记日志，不影响截图本身。
+/// 设置里没打开「保留最近截图」时直接跳过。
+fn record_shot(app: &AppHandle, bytes: &[u8], source: &str) {
+    let enabled = app
+        .state::<crate::settings::SettingsState>()
+        .snapshot()
+        .map(|settings| settings.shots.enabled)
+        .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    let Ok((width, height)) = validate_image(bytes) else {
+        return;
+    };
+    let Ok(dir) = crate::data_dir(app) else {
+        return;
+    };
+    if let Err(error) = crate::shots::record(&dir, bytes, width, height, source) {
+        log::warn!("写入截图历史失败：{error}");
+    }
+}
+
+#[tauri::command]
+pub async fn pin_capture(
+    app: AppHandle,
+    state: State<'_, CaptureState>,
+    request: Request<'_>,
+) -> Result<(), String> {
+    let bytes = image_from_request(&request)?;
+    let record = bytes.clone();
+    open_pin_window(&app, &state, bytes)?;
+    record_shot(&app, &record, "pin");
     Ok(())
+}
+
+#[tauri::command]
+pub fn shot_history(app: AppHandle) -> Result<Vec<crate::shots::Shot>, String> {
+    let dir = crate::data_dir(&app)?;
+    Ok(crate::shots::load(&dir))
+}
+
+#[tauri::command]
+pub fn shot_thumb(app: AppHandle, id: String) -> Result<Response, String> {
+    let dir = crate::data_dir(&app)?;
+    Ok(Response::new(crate::shots::thumb(&dir, &id)?))
+}
+
+#[tauri::command]
+pub async fn shot_pin(
+    app: AppHandle,
+    state: State<'_, CaptureState>,
+    id: String,
+) -> Result<(), String> {
+    let dir = crate::data_dir(&app)?;
+    let bytes = crate::shots::image(&dir, &id)?;
+    open_pin_window(&app, &state, bytes).map(|_| ())
+}
+
+#[tauri::command]
+pub async fn shot_copy(app: AppHandle, id: String) -> Result<(), String> {
+    let dir = crate::data_dir(&app)?;
+    let bytes = crate::shots::image(&dir, &id)?;
+    copy_bytes(app, bytes).await
+}
+
+#[tauri::command]
+pub fn shot_delete(app: AppHandle, id: String) -> Result<(), String> {
+    let dir = crate::data_dir(&app)?;
+    crate::shots::remove(&dir, &id)
+}
+
+#[tauri::command]
+pub fn shot_clear(app: AppHandle) -> Result<(), String> {
+    let dir = crate::data_dir(&app)?;
+    crate::shots::clear(&dir)
+}
+
+/// 「最近截图」的定位：路径只取 `shots/` 里索引登记过的那张原图。
+#[tauri::command]
+pub fn shot_reveal(app: AppHandle, id: String) -> Result<(), String> {
+    let dir = crate::data_dir(&app)?;
+    let path = crate::shots::path_of(&dir, &id)?;
+    crate::open_in_file_manager(&path.to_string_lossy())
 }
 
 #[tauri::command]

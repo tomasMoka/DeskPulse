@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import DashboardPage from './DashboardPage.vue';
 import CleanupDialog from './CleanupDialog.vue';
 import SettingsCenter from './SettingsCenter.vue';
+import ShotsPage from './ShotsPage.vue';
 import TransferPage from './transfer/TransferPage.vue';
 import TrendsPage from './TrendsPage.vue';
 import BrandMark from '../shared/BrandMark.vue';
@@ -17,7 +18,7 @@ import { buildTreemap, cacheBlockReason, completenessNote, incomplete, totalOf,
   type ScanFinished, type ScanOptions, type ScanProgress, type ScanReport, type ScanView, type TypeShare }
   from './storage';
 
-type Page = 'disk' | 'caches' | 'dashboard' | 'trends' | 'transfer';
+type Page = 'disk' | 'caches' | 'dashboard' | 'trends' | 'shots' | 'transfer';
 /** 磁盘页的四种视图：面积图、大文件、类型构成、构建产物（只读）。 */
 type View = 'map' | 'large' | 'types' | 'artifacts';
 
@@ -758,6 +759,8 @@ const openDashboard = () => switchPage('dashboard');
 const openSettings = (pane: 'general' | 'theme' | 'capture' | 'alerts' | 'update' = 'general') =>
   void settingsCenter.value?.open({ pane });
 const openTrends = () => switchPage('trends');
+/** 托盘「最近截图…」派发这个事件。 */
+const openShots = () => switchPage('shots');
 const openTheme = () => void settingsCenter.value?.open({ pane: 'theme' });
 /** 品牌图标红点的一键更新：打开「更新」分组并自动下载安装。 */
 const openUpdate = () => void settingsCenter.value?.open({ pane: 'update', autoInstall: true });
@@ -799,6 +802,7 @@ onMounted(() => {
   window.addEventListener('disklens-open-settings', openSettingsEvent);
   // 托盘「应用趋势…」与点通知都派发这个事件。
   window.addEventListener('disklens-open-trends', openTrends);
+  window.addEventListener('disklens-open-shots', openShots);
   window.addEventListener('disklens-open-theme', openTheme);
   window.addEventListener('disklens-open-update', openUpdate);
   window.addEventListener('keydown', openSettingsByKeyboard);
@@ -826,6 +830,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('disklens-open-status', openDashboard);
   window.removeEventListener('disklens-open-settings', openSettingsEvent);
   window.removeEventListener('disklens-open-trends', openTrends);
+  window.removeEventListener('disklens-open-shots', openShots);
   window.removeEventListener('disklens-open-theme', openTheme);
   window.removeEventListener('disklens-open-update', openUpdate);
   window.removeEventListener('keydown', openSettingsByKeyboard);
@@ -857,6 +862,7 @@ watch(cached, value => document.body.classList.toggle('cache-mode', value), { im
         @click="switchPage('caches')">应用清理</button>
       <button id="dashboard-tab" :aria-pressed="page === 'dashboard'" @click="switchPage('dashboard')">状态</button>
       <button v-if="nativeTools" id="trends-tab" :aria-pressed="page === 'trends'" @click="switchPage('trends')">应用趋势</button>
+      <button id="shots-tab" :aria-pressed="page === 'shots'" @click="switchPage('shots')">最近截图</button>
       <button id="transfer-tab" :aria-pressed="page === 'transfer'" @click="switchPage('transfer')">互传</button>
     </nav>
     <div class="main-header-actions">
@@ -1037,6 +1043,7 @@ watch(cached, value => document.body.classList.toggle('cache-mode', value), { im
   </main>
   <DashboardPage :active="page === 'dashboard'" />
   <TrendsPage :active="page === 'trends'" />
+  <ShotsPage :active="page === 'shots'" />
   <TransferPage :active="page === 'transfer'" />
   <CleanupDialog ref="cleanupDialog" :apply="applyCleanup" @rescan="rescanCleanup" />
   <dialog id="confirmation" ref="confirmation" @close="finishTrash">

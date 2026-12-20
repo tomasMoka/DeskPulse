@@ -167,6 +167,13 @@ impl StatusAlertSetting {
     }
 }
 
+/// 截图历史：默认关闭，打开后每次保存、复制或贴图都记一条（最多 50 条）。
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ShotsSetting {
+    pub enabled: bool,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CaptureSettings {
@@ -175,6 +182,7 @@ pub struct CaptureSettings {
     pub output: OutputSetting,
     pub trends: TrendsSetting,
     pub status_alert: StatusAlertSetting,
+    pub shots: ShotsSetting,
 }
 
 impl CaptureSettings {
@@ -235,6 +243,21 @@ fn store(app: &AppHandle, settings: &CaptureSettings) -> Result<(), String> {
     let path = settings_path(app)?;
     let bytes = serde_json::to_vec_pretty(settings).map_err(|error| error.to_string())?;
     fs::write(path, bytes).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn save_shots_setting(
+    app: AppHandle,
+    state: State<'_, SettingsState>,
+    shots: ShotsSetting,
+) -> Result<(), String> {
+    let next = {
+        let mut settings = state.settings.lock().map_err(|error| error.to_string())?;
+        settings.shots = shots;
+        settings.clone()
+    };
+    log::info!("保存截图历史开关：{}", next.shots.enabled);
+    store(&app, &next)
 }
 
 #[tauri::command]
@@ -389,6 +412,7 @@ mod tests {
         assert!(!settings.shortcut.enabled);
         assert_eq!(settings.shortcut.code, "KeyP");
         // 缺失字段取默认值，延时被夹到上限。
+        assert!(!settings.shots.enabled, "旧设置文件里截图历史默认关闭");
         let settings = settings.normalized();
         assert_eq!(settings.delay.seconds, 10);
         assert_eq!(settings.output.template, DEFAULT_TEMPLATE);
