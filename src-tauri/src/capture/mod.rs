@@ -579,15 +579,18 @@ async fn select_on_screen(app: AppHandle, mode: OverlayCapture) -> Result<(), St
         let app_window = window.clone();
         window
             .run_on_main_thread(move || {
+                // 先不显示：窗口还是隐藏的，前端把快照画进 canvas 之后自己调
+                // show_capture_overlay 现身。先显示再画，用户会看到一屏空白页（白屏一闪）。
+                #[cfg(target_os = "macos")]
                 let result = (|| {
-                    #[cfg(target_os = "macos")]
                     unsafe {
                         dl_prepare_capture_overlay(app_window.ns_window()?);
                     }
-                    app_window.show()?;
-                    app_window.set_focus()?;
                     app_window.eval("window.dispatchEvent(new Event('disklens-overlay-ready'))")
                 })();
+                #[cfg(not(target_os = "macos"))]
+                let result =
+                    app_window.eval("window.dispatchEvent(new Event('disklens-overlay-ready'))");
                 let _ = send.try_send(result);
             })
             .map_err(|error| error.to_string())?;
@@ -612,6 +615,16 @@ async fn select_on_screen(app: AppHandle, mode: OverlayCapture) -> Result<(), St
         }
     }
     result
+}
+
+/// 选区画面已经画好，这时候才显示覆盖层窗口并聚焦。
+#[tauri::command]
+pub fn show_capture_overlay(window: WebviewWindow) -> Result<(), String> {
+    if window.label() != "capture-overlay" {
+        return Err("截图选区不可用".into());
+    }
+    window.show().map_err(|error| error.to_string())?;
+    window.set_focus().map_err(|error| error.to_string())
 }
 
 #[tauri::command]

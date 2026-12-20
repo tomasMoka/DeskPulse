@@ -1699,6 +1699,7 @@ fn main() {
         capture::capture_screen,
         capture::start_capture_overlay,
         capture::take_capture_overlay,
+        capture::show_capture_overlay,
         capture::close_capture_overlay,
         capture::edit_capture_overlay,
         capture::set_capture_overlay_region,

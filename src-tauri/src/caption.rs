@@ -36,6 +36,11 @@ fn apply(window: &Window, caption: &str, text: &str, dark: bool) {
     let Ok(handle) = window.hwnd() else {
         return;
     };
+    // 无边框窗口（截图选区覆盖层、状态弹窗）没有系统标题栏，不需要上色。
+    // 对透明的覆盖层窗口调 DwmSetWindowAttribute 会让它重绘时闪一帧白屏。
+    if matches!(window.is_decorated(), Ok(false)) {
+        return;
+    }
     let hwnd = handle.0 as HWND;
     let immersive: i32 = i32::from(dark);
     unsafe {

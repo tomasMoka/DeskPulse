@@ -330,6 +330,21 @@ export function mountOverlay(root: HTMLElement): () => void {
     announce(lastArea ? '拖动框选 · L 上次选区 · Esc 取消' : '拖动框选 · Esc 取消');
   }
 
+  /** 等画面真的合成出一帧：隐藏窗口里 rAF 也在跑；万一被节流就超时先显示，不能卡住。 */
+  function nextPaint(): Promise<void> {
+    return new Promise(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, 120);
+      requestAnimationFrame(() => requestAnimationFrame(finish));
+    });
+  }
+
   function useLastArea(): void {
     if (!image || selection || busy || gesture || !lastArea) return;
     selection = { ...lastArea };
@@ -455,8 +470,14 @@ export function mountOverlay(root: HTMLElement): () => void {
       choose('select');
       render();
       showStartHint();
+      // 画完、并且等画面真的出了一帧再让窗口现身：先显示再画，用户会看到一屏空白页面
+      // （白屏一闪）；只画完就显示，首帧仍是空页面，要等合成器下一帧才换上新画面（实测 ~70 ms）。
+      await nextPaint();
+      await invoke('show_capture_overlay');
     } catch (error) {
       announce(String(error.message || error));
+      // 画面没画出来时窗口还是隐藏的，收起覆盖层并恢复原来的窗口，别把用户晾在看不见的状态里。
+      await invoke('close_capture_overlay').catch(() => {});
     } finally {
       loading = false;
       updateOutline();

@@ -87,7 +87,9 @@ WebView 侧同一台机器对比（同一块 3.7M 像素画布）：
 | `src-tauri/src/capture/win.rs` | `swap_red_blue`（u32 快路径）；`copy_rgba`；`dib_from_rgba` 重写；删掉 `decode_rgba` / `copy_image`，统一走 `capture` 的 `decode_png_snapshot`。 |
 | `Cargo.toml` | `[profile.dev.package.png]`、`[profile.dev.package.fdeflate]` 的 `opt-level = 3`：开发构建里 PNG 编码从 2.1 s 降到 0.25 s（3.7M 像素），截图历史的缩略图与 macOS 剪贴板编码受益。 |
 | `ui/shared/snapshot.ts` | 新增：DPIX 快照的编解码（`snapshotCanvas` / `snapshotBytes` / `isSnapshot`）。 |
-| `ui/screenshots/overlay-controller.ts` | 背景用 `snapshotCanvas`；复制 / 贴图 / 继续编辑 / 长图用 `snapshotBytes`；保存和 OCR 仍用 `png()`。 |
+| `ui/screenshots/overlay-controller.ts` | 背景用 `snapshotCanvas`；复制 / 贴图 / 继续编辑 / 长图用 `snapshotBytes`；保存和 OCR 仍用 `png()`。画完并等两帧 rAF（`nextPaint`）后才调 `show_capture_overlay` 让窗口现身，失败调 `close_capture_overlay`。 |
+| `src-tauri/tauri.conf.json`、`ui/screenshots/overlay.css` | `capture-overlay` 窗口 `transparent: true`；覆盖层页的 `html` / `body` 背景透明（见第 6 节）。 |
+| `src-tauri/src/caption.rs` | `is_decorated()` 为 false 的无边框窗口不再调 `DwmSetWindowAttribute`：对透明覆盖层调用会让它闪一帧白屏。 |
 | `ui/screenshots/capture-controller.ts` | `bytesImage` 兼容快照与 PNG；`acceptBytes` / 主屏幕抓取改用它；复制 / 贴图发快照。 |
 | `ui/screenshots/PinApp.vue`、`capture.css` | 贴图窗口改用 canvas 显示快照（`.pin-view img, .pin-view canvas` 同一套样式）。 |
 | `.gitignore`、`AGENT.md` | 登记本文档。 |
@@ -141,7 +143,7 @@ WebView 侧同一台机器对比（同一块 3.7M 像素画布，`jsperf` 探针
 ### 4.4 后续可做
 
 - 快照传 3 字节 RGB（省 25%）。
-- 覆盖层改用透明窗：窗口只显示框选与提示，实时看桌面；选区确认时由 Rust 裁剪内存里的快照，按需取小块给放大镜。这样干脆不传整屏像素。
+- 覆盖层窗口已改透明窗（见第 6 节），但仍在传整屏快照；进一步可以让窗口只显示框选与提示、实时看桌面，选区确认时由 Rust 裁剪内存里的快照，按需取小块给放大镜——这样干脆不传整屏像素。
 - 抓屏换 `CreateDIBSection` 直接 BitBlt 到位图（省掉 `GetDIBits` 的一次拷贝）或 DXGI Desktop Duplication。
 
 ## 5. 不做
@@ -150,3 +152,36 @@ WebView 侧同一台机器对比（同一块 3.7M 像素画布，`jsperf` 探针
 - 不引入 WebCodecs 或硬件解码。
 - 不动 macOS 的 `screencapture` 进程方案（macOS 的 `dl_write_display_png` 流程不变，拿到 PNG 后转快照）。
 - 不改保存 PNG 与 OCR 的输入格式（仍传 PNG）。
+
+
+## 6. 选择截图时的白屏一闪（2026-12-20）
+
+现象：按快捷键 / 点「区域截图」，选区覆盖层先闪一下白屏再出画面。
+
+原因（逐步测出来的）：
+
+1. `select_on_screen` 先 `show()` 窗口再 `eval(disklens-overlay-ready)`；覆盖层收到快照要传 33 MB（~480 ms）才 `putImageData`。这段里窗口显示的是页面空白底（浅色主题下接近白，~300 ms）。
+2. 改成「前端画完再显示」后仍有一小段空白：窗口第一次显示时 DWM 先出一帧旧的 / 空的合成画面（实测 ~70 ms）；画完后再等两帧 `requestAnimationFrame`（隐藏窗口里 rAF 照样 60 fps）才显示，降到 ~34 ms。
+3. 最后定位到 `caption.rs`：覆盖层显示并获焦后，`initializeTheme` 的 `focus → applyTheme() → syncWindowCaption()` 会对它调 `set_window_caption`（`DwmSetWindowAttribute` 设标题栏配色）。对透明的无边框覆盖层调用会让 DWM 重排时闪白约 40 ms；把该调用在页面里拦住后白帧消失。
+
+改法：
+
+| 位置 | 改动 |
+| --- | --- |
+| `capture/mod.rs` | `select_on_screen` 不再自己 `show()` / `set_focus()`，只派发 `disklens-overlay-ready`；新命令 `show_capture_overlay(window)` 负责 `show()` + `set_focus()`，由覆盖层前端在画完之后调。 |
+| `overlay-controller.ts` | `load()`：`render()` → `showStartHint()` → `nextPaint()`（两帧 rAF，120 ms 超时兜底）→ `invoke('show_capture_overlay')`；catch 里 `announce` 并 `close_capture_overlay`（窗口还没显示过，错的时候别把用户晾在看不见的状态）。 |
+| `tauri.conf.json` / `overlay.css` | 覆盖层窗口 `transparent: true`，页面 `html` / `body` 背景透明：窗口显示前透出的是真正的桌面，空白帧 / 旧帧都不会刺眼。 |
+| `caption.rs` | `apply()`：`is_decorated()` 为 false 的无边框窗口（覆盖层、状态弹窗）直接返回，不调 `DwmSetWindowAttribute`。 |
+
+验证（Windows，debug，主窗口页面背景改成品红后在画面点以 ~16 ms 采样，5 秒）：
+
+| 阶段 | 采样结果 |
+| --- | --- |
+| 改前（先 show 再画） | 触发后 ~300 ms 的浅色空白帧（235,233,241） |
+| 画完再显示 | 显示后约 70 ms 的旧帧（深色页底） |
+| 再等两帧 rAF | 约 34 ms 的白混色（255,90,255） |
+| 透明窗 + 不再调 `set_window_caption` | 297 个采样全为洋红，无异色帧 |
+
+对照实验：在页面里把 `set_window_caption` 的 invoke 换成空实现 → 白帧消失，锁定根因。改后选区拖动 750×450、复制 125 ms、剪贴板图片 750×450 且颜色与屏幕一致。
+
+macOS 侧：同一套流程（`dl_prepare_capture_overlay` 仍在 `eval` 前调），透明窗依赖已打开的 `macOSPrivateApi`；`is_decorated()` 过滤同样适用，未实机复测。

@@ -1,7 +1,10 @@
+/* 覆盖层窗口是透明窗：快照画进 canvas 之前，窗口透出的是真正的桌面，
+   不会出现空白页（白屏一闪）或上一张旧图。 */
+html:has(> body.overlay) { background: transparent; }
 body.overlay {
   display: block;
   overflow: hidden;
-  background: var(--canvas);
+  background: transparent;
   -webkit-user-select: none;
   user-select: none;
 }
