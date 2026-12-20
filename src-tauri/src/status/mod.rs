@@ -1,3 +1,4 @@
+pub mod alerts;
 pub(crate) mod weather;
 #[cfg(windows)]
 mod win_sensors;
@@ -11,7 +12,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use sysinfo::{Components, Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{
+    Components, Disks, Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind,
+};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, Submenu},
@@ -253,6 +256,39 @@ fn per_second(counters: (u64, u64), interval: Duration) -> (u64, u64) {
     )
 }
 
+/// 启动卷：macOS 取 /System/Volumes/Data（退回 /），Windows 取 SystemDrive（退回第一个卷）。
+fn startup_disk(disks: &Disks) -> Option<&sysinfo::Disk> {
+    #[cfg(target_os = "macos")]
+    {
+        disks
+            .iter()
+            .find(|disk| disk.mount_point() == std::path::Path::new("/System/Volumes/Data"))
+            .or_else(|| {
+                disks
+                    .iter()
+                    .find(|disk| disk.mount_point() == std::path::Path::new("/"))
+            })
+    }
+    #[cfg(windows)]
+    {
+        disks
+            .iter()
+            .find(|disk| {
+                std::env::var_os("SystemDrive").is_some_and(|drive| {
+                    disk.mount_point()
+                        .to_string_lossy()
+                        .trim_end_matches('\\')
+                        .eq_ignore_ascii_case(&drive.to_string_lossy())
+                })
+            })
+            .or_else(|| disks.iter().next())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        disks.iter().next()
+    }
+}
+
 impl Sampler {
     fn sample(&mut self) -> Snapshot {
         let now = Instant::now();
@@ -298,28 +334,7 @@ impl Sampler {
         let cpu_temperature = component_temperature("cpu").or_else(platform_cpu_temperature);
         let gpu_temperature =
             reading(extra.gpu_temperature).or_else(|| component_temperature("gpu").map(f64::from));
-        let volumes = &self.disks;
-        #[cfg(target_os = "macos")]
-        let disk = volumes
-            .iter()
-            .find(|disk| disk.mount_point() == std::path::Path::new("/System/Volumes/Data"))
-            .or_else(|| {
-                volumes
-                    .iter()
-                    .find(|disk| disk.mount_point() == std::path::Path::new("/"))
-            });
-        #[cfg(windows)]
-        let disk = volumes
-            .iter()
-            .find(|disk| {
-                std::env::var_os("SystemDrive").is_some_and(|drive| {
-                    disk.mount_point()
-                        .to_string_lossy()
-                        .trim_end_matches('\\')
-                        .eq_ignore_ascii_case(&drive.to_string_lossy())
-                })
-            })
-            .or_else(|| volumes.iter().next());
+        let disk = startup_disk(&self.disks);
         let disk_rates = disk.zip(elapsed).and_then(|(disk, interval)| {
             let usage = disk.usage();
             (usage.total_read_bytes > 0 || usage.total_written_bytes > 0)
@@ -399,6 +414,139 @@ impl Sampler {
         self.cached = Some(snapshot.clone());
         snapshot
     }
+}
+
+/// 阈值提醒要用的两项数据：内存已用/总量，启动卷可用/总量。
+#[derive(Clone, Copy, Debug)]
+pub struct Pressure {
+    pub memory_used: u64,
+    pub memory_total: u64,
+    pub disk_available: u64,
+    pub disk_total: u64,
+}
+
+impl Sampler {
+    /// 只刷新内存与卷容量，供后台阈值检查使用；不刷新 CPU、进程与网络。
+    pub fn pressure(&mut self) -> Option<Pressure> {
+        self.system.refresh_memory();
+        self.disks.refresh(true);
+        let (memory_used, memory_total) = (self.system.used_memory(), self.system.total_memory());
+        if memory_total == 0 {
+            return None;
+        }
+        let disk = startup_disk(&self.disks)?;
+        Some(Pressure {
+            memory_used,
+            memory_total,
+            disk_available: disk.available_space(),
+            disk_total: disk.total_space(),
+        })
+    }
+}
+
+/// 允许结束的进程：排除系统保留 PID（Unix 的 init 与内核线程，Windows 的 System / Idle）与本进程。
+fn end_allowed(pid: u32) -> bool {
+    pid > 4 && pid != std::process::id()
+}
+
+#[cfg(unix)]
+fn request_exit(system: &System, pid: Pid) -> bool {
+    system
+        .process(pid)
+        .and_then(|process| process.kill_with(sysinfo::Signal::Term))
+        .unwrap_or(false)
+}
+
+/// Windows 没有 SIGTERM：不带 `/F` 的 taskkill 会给进程的窗口发 WM_CLOSE，算「正常退出」。
+#[cfg(windows)]
+fn request_exit(_system: &System, pid: Pid) -> bool {
+    let Some(root) = std::env::var_os("SystemRoot") else {
+        return false;
+    };
+    std::process::Command::new(
+        std::path::PathBuf::from(root)
+            .join("System32")
+            .join("taskkill.exe"),
+    )
+    .args(["/PID", &pid.to_string()])
+    .output()
+    .is_ok_and(|output| output.status.success())
+}
+
+impl Sampler {
+    /// 结束一个进程。`force` 为假先请求正常退出，为真直接强制结束。
+    pub fn end_process(&mut self, pid: u32, force: bool) -> Result<(), String> {
+        if !end_allowed(pid) {
+            return Err("不能结束这个进程".into());
+        }
+        let target = Pid::from_u32(pid);
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[target]),
+            true,
+            ProcessRefreshKind::nothing().with_memory(),
+        );
+        if self.system.process(target).is_none() {
+            return Err("进程已退出或不存在".into());
+        }
+        if force {
+            let killed = self
+                .system
+                .process(target)
+                .is_some_and(|process| process.kill());
+            if !killed {
+                return Err("结束失败，可能需要管理员权限".into());
+            }
+        } else if !request_exit(&self.system, target) {
+            return Err("进程没有响应正常退出，可以改用强制结束".into());
+        }
+        // 清掉采样缓存，下一次轮询不再用旧快照，状态页很快就能看到进程消失。
+        self.cached = None;
+        log::info!(
+            "进程 {pid} 已{}",
+            if force {
+                "强制结束"
+            } else {
+                "请求退出"
+            }
+        );
+        Ok(())
+    }
+
+    /// 进程可执行文件的路径。按需只刷新这一个 PID，采样里不带路径字段。
+    pub fn process_path(&mut self, pid: u32) -> Option<String> {
+        let target = Pid::from_u32(pid);
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[target]),
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+        );
+        self.system
+            .process(target)
+            .and_then(|process| process.exe())
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+}
+
+#[tauri::command]
+pub fn quit_process(
+    state: State<'_, Arc<Mutex<Sampler>>>,
+    pid: u32,
+    force: bool,
+) -> Result<(), String> {
+    Arc::clone(state.inner())
+        .lock()
+        .map_err(|error| error.to_string())?
+        .end_process(pid, force)
+}
+
+#[tauri::command]
+pub fn reveal_process(state: State<'_, Arc<Mutex<Sampler>>>, pid: u32) -> Result<(), String> {
+    let sampler = Arc::clone(state.inner());
+    let mut guard = sampler.lock().map_err(|error| error.to_string())?;
+    let path = guard.process_path(pid);
+    drop(guard);
+    let path = path.ok_or("读不到这个进程的可执行文件")?;
+    crate::open_in_file_manager(&path)
 }
 
 #[tauri::command]
@@ -633,6 +781,48 @@ mod tests {
         assert_eq!(tray_tooltip(false), "桌面脉搏 状态");
         assert_eq!(tray_tooltip(true), "桌面脉搏 · 有新版本");
         assert_eq!(capture_seconds_label(5), "延时截图 · 5 秒");
+    }
+
+    #[test]
+    fn end_allowed_rejects_reserved_and_own_pid() {
+        for pid in 0..=4 {
+            assert!(!end_allowed(pid), "PID {pid} 不该允许结束");
+        }
+        assert!(!end_allowed(std::process::id()), "不能结束本进程");
+    }
+
+    #[cfg(unix)]
+    fn sleeper() -> std::process::Command {
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        command
+    }
+
+    #[cfg(windows)]
+    fn sleeper() -> std::process::Command {
+        let mut command = std::process::Command::new("ping");
+        command.args(["-n", "30", "127.0.0.1"]);
+        command
+    }
+
+    #[test]
+    fn end_process_terminates_a_spawned_child() {
+        let mut sampler = Sampler::default();
+        let mut child = sleeper()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动测试进程");
+        let pid = child.id();
+        assert!(end_allowed(pid), "子进程应允许结束");
+        let result = sampler.end_process(pid, true);
+        assert!(result.is_ok(), "强制结束应成功：{result:?}");
+        let status = child.wait().expect("等待测试进程");
+        assert!(!status.success());
+        assert!(
+            sampler.end_process(pid, true).is_err(),
+            "已退出的进程再结束应报错"
+        );
     }
 
     #[test]

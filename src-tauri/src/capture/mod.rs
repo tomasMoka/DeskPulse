@@ -828,6 +828,17 @@ async fn copy_bytes(app: AppHandle, bytes: Vec<u8>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn copy_recognized_text(app: AppHandle, text: String) -> Result<(), String> {
+    copy_clipboard_text(app, text).await
+}
+
+/// 把任意文本写进剪贴板。与识别文字共用同一套原生实现，不走浏览器剪贴板，
+/// 免掉 WebView 的剪贴板权限提示（状态页「复制 PID」用）。
+#[tauri::command]
+pub async fn copy_plain_text(app: AppHandle, text: String) -> Result<(), String> {
+    copy_clipboard_text(app, text).await
+}
+
+async fn copy_clipboard_text(app: AppHandle, text: String) -> Result<(), String> {
     if text.len() > 512 * 1024 {
         return Err("文字内容过长".into());
     }
@@ -979,7 +990,7 @@ pub async fn save_capture(
 }
 
 #[tauri::command]
-pub fn pin_capture(
+pub async fn pin_capture(
     app: AppHandle,
     state: State<'_, CaptureState>,
     request: Request<'_>,
@@ -1004,13 +1015,18 @@ pub fn pin_capture(
                 (f64::from(height) * scale).max(90.0),
             )
             .always_on_top(true)
+            // 透明窗口才能让贴图的透明度露出身后的内容。macOS 还需要
+            // tauri.conf.json 里的 macOSPrivateApi，否则窗口背景仍是不透明的。
+            .transparent(true)
             .build();
     if let Err(error) = result {
         if let Ok(mut pins) = state.pins.lock() {
             pins.remove(&label);
         }
+        log::warn!("贴图窗口 {label} 创建失败：{error}");
         return Err(error.to_string());
     }
+    log::info!("贴图窗口 {} 已创建", label);
     Ok(())
 }
 
@@ -1034,6 +1050,62 @@ pub fn drop_pin(window: &tauri::Window, event: &WindowEvent) {
             pins.remove(window.label());
         }
     }
+}
+
+/// 贴图缩放后的物理像素尺寸：等比、只在合理范围内变化。
+fn scaled_pin_size(width: u32, height: u32, factor: f64) -> Option<(u32, u32)> {
+    if !factor.is_finite() || !(0.2..=5.0).contains(&factor) || width == 0 || height == 0 {
+        return None;
+    }
+    const MIN: f64 = 80.0;
+    const MAX: f64 = 8000.0;
+    let scale = |value: u32| ((f64::from(value) * factor).round().clamp(MIN, MAX)) as u32;
+    Some((scale(width), scale(height)))
+}
+
+fn pin_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label().starts_with("pin-") {
+        Ok(())
+    } else {
+        Err("贴图窗口不可用".into())
+    }
+}
+
+/// 缩放贴图：窗口和内容一起等比变大或变小，保持原比例，并让内容中心留在原处。
+#[tauri::command]
+pub fn zoom_pin(window: WebviewWindow, factor: f64) -> Result<(), String> {
+    pin_window(&window)?;
+    let before = window.inner_size().map_err(|error| error.to_string())?;
+    let (width, height) = scaled_pin_size(before.width, before.height, factor)
+        .ok_or_else(|| "缩放比例无效".to_owned())?;
+    if let Ok(position) = window.outer_position() {
+        // 中心不变：新尺寸比原来小就把左上角往右下挪回去，反之亦然。
+        let shift = |from: u32, to: u32, at: i32| {
+            i32::try_from(i64::from(at) + (i64::from(from) - i64::from(to)) / 2).unwrap_or(at)
+        };
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            shift(before.width, width, position.x),
+            shift(before.height, height, position.y),
+        ));
+    }
+    window
+        .set_size(tauri::PhysicalSize::new(width, height))
+        .map_err(|error| error.to_string())
+}
+
+/// 鼠标穿透：开启后点击与悬停都穿过贴图，键盘仍可操作。
+#[tauri::command]
+pub fn pin_click_through(window: WebviewWindow, ignore: bool) -> Result<(), String> {
+    pin_window(&window)?;
+    window
+        .set_ignore_cursor_events(ignore)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn close_pin(window: WebviewWindow) -> Result<(), String> {
+    pin_window(&window)?;
+    window.close().map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -1121,6 +1193,21 @@ mod tests {
         assert_eq!(clip_to_desktop((2200, 0, 400, 400), desktop), None);
         assert_eq!(clip_to_desktop((-30, 100, 30, 400), desktop), None);
         assert_eq!(clip_to_desktop((10, 10, 1, 400), desktop), None);
+    }
+
+    #[test]
+    fn scaled_pin_size_keeps_ratio_and_clamps_bad_factors() {
+        assert_eq!(scaled_pin_size(300, 200, 1.5), Some((450, 300)));
+        assert_eq!(scaled_pin_size(300, 200, 1.0), Some((300, 200)));
+        assert_eq!(
+            scaled_pin_size(100, 50, 0.2),
+            Some((80, 80)),
+            "再小也不低于 80"
+        );
+        assert_eq!(scaled_pin_size(300, 200, 0.0), None, "因子为 0 无效");
+        assert_eq!(scaled_pin_size(300, 200, 9.0), None, "单次放大超出上限无效");
+        assert_eq!(scaled_pin_size(300, 200, f64::NAN), None);
+        assert_eq!(scaled_pin_size(0, 200, 1.2), None, "没有宽高的贴图不能缩放");
     }
 
     #[test]

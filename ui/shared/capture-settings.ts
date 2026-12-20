@@ -35,11 +35,21 @@ export interface TrendsSetting {
   window_days: number;
 }
 
+/** 系统阈值提醒：内存或启动卷使用率越过阈值时发一条系统通知。 */
+export interface StatusAlertSetting {
+  enabled: boolean;
+  /** 内存使用率阈值（百分比）。 */
+  memory_percent: number;
+  /** 启动卷使用率阈值（百分比）。 */
+  disk_percent: number;
+}
+
 export interface CaptureSettings {
   shortcut: ShortcutSetting;
   delay: DelaySetting;
   output: OutputSetting;
   trends: TrendsSetting;
+  status_alert: StatusAlertSetting;
 }
 
 export const defaultShortcut: ShortcutSetting = {
@@ -65,16 +75,25 @@ export const defaultTrends: TrendsSetting = {
   window_days: 7,
 };
 
+export const defaultStatusAlert: StatusAlertSetting = {
+  enabled: false,
+  memory_percent: 85,
+  disk_percent: 90,
+};
+
 export const defaultSettings: CaptureSettings = {
   shortcut: defaultShortcut,
   delay: { enabled: false, seconds: 3 },
   output: defaultOutput,
   trends: defaultTrends,
+  status_alert: defaultStatusAlert,
 };
 
 /** 阈值与窗口的合法范围；后端 save_trends_setting 仍是最终校验方。 */
 export const trendRange = { min: 1, max: 500 } as const;
 export const trendWindows = [7, 30] as const;
+/** 系统提醒阈值的合法范围；后端 save_status_alert 仍是最终校验方。 */
+export const statusAlertRange = { min: 10, max: 99 } as const;
 
 export const delayRange = { min: 1, max: 10 } as const;
 
@@ -146,6 +165,9 @@ function normalize(value: Partial<CaptureSettings> | null | undefined): CaptureS
   const delay = { ...defaultSettings.delay, ...(value?.delay ?? {}) };
   const output = { ...defaultOutput, ...(value?.output ?? {}) };
   const trends = { ...defaultTrends, ...(value?.trends ?? {}) };
+  const statusAlert = { ...defaultStatusAlert, ...(value?.status_alert ?? {}) };
+  const percent = (raw: unknown, fallback: number) => Math.min(statusAlertRange.max,
+    Math.max(statusAlertRange.min, Math.round(Number(raw)) || fallback));
   return {
     shortcut,
     delay: {
@@ -164,6 +186,11 @@ function normalize(value: Partial<CaptureSettings> | null | undefined): CaptureS
       threshold_gb: Math.min(trendRange.max, Math.max(trendRange.min,
         Math.round(Number(trends.threshold_gb)) || defaultTrends.threshold_gb)),
       window_days: Number(trends.window_days) === 30 ? 30 : defaultTrends.window_days,
+    },
+    status_alert: {
+      enabled: !!statusAlert.enabled,
+      memory_percent: percent(statusAlert.memory_percent, defaultStatusAlert.memory_percent),
+      disk_percent: percent(statusAlert.disk_percent, defaultStatusAlert.disk_percent),
     },
   };
 }
@@ -190,6 +217,13 @@ export async function saveDelay(delay: DelaySetting): Promise<CaptureSettings> {
 
 export async function saveTrends(trends: TrendsSetting): Promise<CaptureSettings> {
   await invoke('save_trends_setting', { trends });
+  broadcast();
+  return readCaptureSettings();
+}
+
+export async function saveStatusAlert(alert: StatusAlertSetting): Promise<CaptureSettings> {
+  await invoke('save_status_alert', { alert });
+  broadcast();
   return readCaptureSettings();
 }
 
@@ -200,16 +234,26 @@ export async function saveOutput(output: OutputSetting): Promise<CaptureSettings
 }
 
 const revisionKey = 'disklens.capture-settings-rev';
+const changeEvent = 'disklens-capture-settings';
 
-/** 其余窗口监听 storage 事件，重新读取设置以刷新快捷键与延时文案。 */
+/**
+ * 通知所有窗口重新读取设置：别的窗口靠 storage 事件，同一个窗口靠自定义事件
+ * （storage 事件只在其它文档里触发）。
+ */
 function broadcast(): void {
   localStorage.setItem(revisionKey, String(Date.now()));
+  window.dispatchEvent(new Event(changeEvent));
 }
 
 export function onCaptureSettingsChange(reload: () => void): () => void {
   const onStorage = (event: StorageEvent) => {
     if (event.key === revisionKey || event.key === null) reload();
   };
+  const onLocal = () => reload();
   window.addEventListener('storage', onStorage);
-  return () => window.removeEventListener('storage', onStorage);
+  window.addEventListener(changeEvent, onLocal);
+  return () => {
+    window.removeEventListener('storage', onStorage);
+    window.removeEventListener(changeEvent, onLocal);
+  };
 }

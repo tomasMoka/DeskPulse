@@ -1492,6 +1492,7 @@ macro_rules! handler {
             settings::save_capture_output,
             settings::pick_save_directory,
             settings::save_trends_setting,
+            settings::save_status_alert,
             scan_folder,
             scan_progress,
             scan_children,
@@ -1611,6 +1612,68 @@ fn main() {
                     }
                 });
             }
+            // 系统阈值提醒：每分钟看一次内存与启动卷占用，超过设置值时发通知；
+            // 同一项 30 分钟内只发一条，关掉开关后不再发。
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut log = status::alerts::AlertLog::default();
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        let Some(alert) = handle
+                            .state::<settings::SettingsState>()
+                            .snapshot()
+                            .ok()
+                            .map(|settings| settings.status_alert)
+                        else {
+                            continue;
+                        };
+                        if !alert.enabled {
+                            continue;
+                        }
+                        let sampler =
+                            Arc::clone(handle.state::<Arc<Mutex<status::Sampler>>>().inner());
+                        let pressure = tauri::async_runtime::spawn_blocking(move || {
+                            sampler
+                                .lock()
+                                .ok()
+                                .and_then(|mut sampler| sampler.pressure())
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        let Some(pressure) = pressure else {
+                            continue;
+                        };
+                        let thresholds = status::alerts::Thresholds {
+                            memory_percent: alert.memory_percent,
+                            disk_percent: alert.disk_percent,
+                        };
+                        for item in status::alerts::evaluate(
+                            pressure.memory_used,
+                            pressure.memory_total,
+                            pressure.disk_available,
+                            pressure.disk_total,
+                            &thresholds,
+                        ) {
+                            if !log.due(item.kind, Instant::now()) {
+                                continue;
+                            }
+                            log::info!("系统提醒：{}", item.body);
+                            use tauri_plugin_notification::NotificationExt;
+                            if let Err(error) = handle
+                                .notification()
+                                .builder()
+                                .title("桌面脉搏 · 系统提醒")
+                                .body(&item.body)
+                                .show()
+                            {
+                                log::warn!("系统提醒：发送通知失败：{error}");
+                            }
+                        }
+                    }
+                });
+            }
             log::info!(
                 "桌面脉搏 {} 启动于 {} {}",
                 app.package_info().version,
@@ -1644,9 +1707,15 @@ fn main() {
         capture::recognize_capture,
         capture::copy_capture,
         capture::copy_recognized_text,
+        capture::copy_plain_text,
         capture::save_capture,
         capture::pin_capture,
-        capture::take_pin
+        capture::take_pin,
+        capture::zoom_pin,
+        capture::pin_click_through,
+        capture::close_pin,
+        status::quit_process,
+        status::reveal_process
     ]);
 
     builder

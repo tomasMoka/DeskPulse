@@ -26,6 +26,25 @@ body.capture-workbench { grid-template-rows: auto auto auto minmax(0, 1fr) auto;
 .capture-footer { border-bottom: 0; border-top: 1px solid var(--line); }
 #capture-status { flex: 1; min-width: 150px; margin: 0; text-align: left; color: var(--muted); font-size: var(--text-sm); }
 .capture-workbench textarea { width: 100%; min-height: 84px; padding: 7px 9px; resize: vertical; }
-body.pin-view { display: grid; grid-template: 1fr / 1fr; height: 100vh; background: var(--sidebar); }
-.pin-view img { width: 100%; height: 100%; min-height: 0; object-fit: contain; }
+/* 贴图窗口：背景透明（窗口本身是透明窗），图片的透明度才能露出身后的内容。 */
+html:has(> body.pin-view), body.pin-view { background: transparent; }
+body.pin-view { display: grid; grid-template: 1fr / 1fr; height: 100vh; }
+.pin-view .pin-stage { position: relative; display: grid; min-width: 0; min-height: 0; place-items: stretch; overflow: hidden; }
+.pin-view img { width: 100%; height: 100%; min-height: 0; object-fit: contain; user-select: none; -webkit-user-drag: none; }
 .pin-view p { place-self: center; color: var(--muted); }
+.pin-view .pin-tools {
+  position: absolute; top: 4px; right: 4px; display: flex; flex-wrap: wrap; align-items: center;
+  justify-content: flex-end; gap: 4px; max-width: calc(100% - 8px); padding: 4px 6px;
+  border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--panel);
+  box-shadow: 0 4px 14px #00000040; opacity: 0; transition: opacity .15s;
+}
+.pin-view .pin-stage:hover .pin-tools, .pin-view .pin-tools:focus-within { opacity: 1; }
+.pin-view .pin-tools button { min-height: var(--control-h-xs); padding: 0 var(--control-pad-x-xs); font-size: var(--control-font-sm); }
+.pin-view .pin-opacity { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: var(--text-xs); }
+.pin-view .pin-opacity input { width: 56px; }
+.pin-view .pin-size { color: var(--muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.pin-view .pin-hint {
+  position: absolute; left: 50%; bottom: 6px; transform: translateX(-50%); margin: 0; padding: 2px 8px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--overlay-bar); color: var(--text);
+  font-size: var(--text-xs); white-space: nowrap;
+}

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { onCaptureSettingsChange } from '../shared/capture-settings';
 import { size } from '../shared/format';
 import { errorText, invoke, listen, type UnlistenFn } from '../shared/tauri';
 import TrendDetail, { type TrendRow } from './TrendDetail.vue';
@@ -45,6 +46,7 @@ const columns: [SortField, string][] = [
 
 const report = ref<TrendReport | null>(null);
 const busy = ref(false);
+const cancelling = ref(false);
 const status = ref('');
 const filter = ref('');
 const sort = ref<SortField>('week');
@@ -150,30 +152,50 @@ function openDetail(name: string): void {
   selected.value = name;
 }
 
-async function load(): Promise<void> {
+async function load(silent = false): Promise<void> {
+  // 测量进行中不要拿旧快照盖掉进度；测量结束时自己会写回报告。
+  if (busy.value) return;
   try {
     report.value = await invoke<TrendReport>('app_trends');
-    status.value = report.value.note;
+    if (!silent) status.value = report.value.note;
   } catch (reason) {
-    status.value = errorText(reason);
+    if (!silent) status.value = errorText(reason);
   }
 }
 
+/** 在「现在量一次」（测量中时为「取消测量」）之间切换。 */
 async function measureNow(): Promise<void> {
-  if (busy.value) return;
+  if (cancelling.value) return;
+  if (busy.value) {
+    cancelling.value = true;
+    progress.value = '正在取消测量…';
+    try {
+      await invoke('cancel_trends');
+    } catch (reason) {
+      cancelling.value = false;
+      status.value = errorText(reason);
+    }
+    return;
+  }
   busy.value = true;
   progress.value = '正在测量应用数据目录…';
+  let measured: TrendReport | null = null;
   try {
-    report.value = await invoke<TrendReport>('measure_app_trends');
-    status.value = report.value.truncated
-      ? '测量完成，部分目录达到条目上限，数字按已读到的部分计算'
-      : '测量完成 · ' + report.value.rows.length + ' 个应用';
+    measured = await invoke<TrendReport>('measure_app_trends');
   } catch (reason) {
     status.value = errorText(reason);
   } finally {
     busy.value = false;
+    cancelling.value = false;
     progress.value = '';
   }
+  if (!measured) return;
+  report.value = measured;
+  status.value = measured.truncated
+    ? '测量完成，部分目录达到条目上限，数字按已读到的部分计算'
+    : '测量完成 · ' + measured.rows.length + ' 个应用';
+  // 测量期间改过提醒阈值或窗口时，报告里的标记还是旧口径：按当前设置静默再读一次。
+  void load(true);
 }
 
 /// 定位用趋势自己的命令：`reveal` 的守卫只认扫描会话里的路径，趋势页的目录永远过不去。
@@ -184,17 +206,26 @@ function reveal(path: string): void {
 }
 
 let unlisten: UnlistenFn | undefined;
+let stopSettingsWatch: (() => void) | undefined;
 onMounted(async () => {
   unlisten = await listen<{ current: string; bytes: number }>('trends-progress', payload => {
     progress.value = '正在测量 ' + payload.current + ' · ' + size(payload.bytes);
   }).catch(() => undefined);
+  // 阈值、窗口期与提醒开关改完后重读报告，让标记、提示带和行内高亮跟上。
+  stopSettingsWatch = onCaptureSettingsChange(() => {
+    if (props.active) void load();
+  });
 });
 
+// 每次切回这一页都重读：后台采样落盘、设置改动或另一窗口测量后都能看到新数据。
 watch(() => props.active, active => {
-  if (active && !report.value) void load();
+  if (active) void load();
 }, { immediate: true });
 
-onBeforeUnmount(() => unlisten?.());
+onBeforeUnmount(() => {
+  unlisten?.();
+  stopSettingsWatch?.();
+});
 </script>
 
 <template>
@@ -206,8 +237,8 @@ onBeforeUnmount(() => unlisten?.());
       </div>
       <div class="trends-actions">
         <span id="trends-measured" class="trends-measured" role="status">{{ measuredText }}</span>
-        <button id="trends-measure" class="primary" :disabled="busy" :aria-busy="busy" @click="measureNow">
-          {{ busy ? '测量中…' : '现在量一次' }}
+        <button id="trends-measure" class="primary" :disabled="cancelling" :aria-busy="busy" @click="measureNow">
+          {{ cancelling ? '正在取消…' : busy ? '取消测量' : '现在量一次' }}
         </button>
         <select id="trends-sort" v-model="sort" aria-label="排序方式">
           <option v-for="[value, label] in sortOptions" :key="value" :value="value">{{ label }}</option>
@@ -272,8 +303,8 @@ onBeforeUnmount(() => unlisten?.());
         <p v-if="!report">正在读取采样记录…</p>
         <p v-else-if="filter.trim()">没有匹配的应用。</p>
         <p v-else>还没有采样记录。</p>
-        <button v-if="report && !filter.trim()" class="primary" :disabled="busy" @click="measureNow">
-          {{ busy ? '测量中…' : '现在量一次' }}
+        <button v-if="report && !filter.trim()" class="primary" :disabled="cancelling" @click="measureNow">
+          {{ cancelling ? '正在取消…' : busy ? '取消测量' : '现在量一次' }}
         </button>
       </div>
     </div>

@@ -11,6 +11,10 @@ const DEFAULT_TREND_THRESHOLD_GB: u64 = 5;
 const MIN_TREND_THRESHOLD_GB: u64 = 1;
 const MAX_TREND_THRESHOLD_GB: u64 = 500;
 const DEFAULT_TREND_WINDOW_DAYS: u64 = 7;
+const DEFAULT_MEMORY_ALERT_PERCENT: u64 = 85;
+const DEFAULT_DISK_ALERT_PERCENT: u64 = 90;
+const MIN_STATUS_ALERT_PERCENT: u64 = 10;
+const MAX_STATUS_ALERT_PERCENT: u64 = 99;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -130,6 +134,39 @@ impl TrendsSetting {
     }
 }
 
+/// 系统阈值提醒：内存或启动卷使用率超过设定值时发系统通知。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct StatusAlertSetting {
+    pub enabled: bool,
+    /// 内存使用率阈值（百分比）。
+    pub memory_percent: u64,
+    /// 启动卷使用率阈值（百分比）。
+    pub disk_percent: u64,
+}
+
+impl Default for StatusAlertSetting {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            memory_percent: DEFAULT_MEMORY_ALERT_PERCENT,
+            disk_percent: DEFAULT_DISK_ALERT_PERCENT,
+        }
+    }
+}
+
+impl StatusAlertSetting {
+    pub fn normalized(mut self) -> Self {
+        self.memory_percent = self
+            .memory_percent
+            .clamp(MIN_STATUS_ALERT_PERCENT, MAX_STATUS_ALERT_PERCENT);
+        self.disk_percent = self
+            .disk_percent
+            .clamp(MIN_STATUS_ALERT_PERCENT, MAX_STATUS_ALERT_PERCENT);
+        self
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CaptureSettings {
@@ -137,6 +174,7 @@ pub struct CaptureSettings {
     pub delay: DelaySetting,
     pub output: OutputSetting,
     pub trends: TrendsSetting,
+    pub status_alert: StatusAlertSetting,
 }
 
 impl CaptureSettings {
@@ -147,6 +185,7 @@ impl CaptureSettings {
             .clamp(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS);
         self.output = self.output.normalized();
         self.trends = self.trends.normalized();
+        self.status_alert = self.status_alert.normalized();
         self
     }
 }
@@ -300,6 +339,27 @@ pub fn save_trends_setting(
     Ok(())
 }
 
+#[tauri::command]
+pub fn save_status_alert(
+    app: AppHandle,
+    state: State<'_, SettingsState>,
+    alert: StatusAlertSetting,
+) -> Result<(), String> {
+    let next = {
+        let mut settings = state.settings.lock().map_err(|error| error.to_string())?;
+        settings.status_alert = alert.normalized();
+        settings.clone()
+    };
+    store(&app, &next)?;
+    log::info!(
+        "保存系统阈值提醒：开启={} 内存={}% 启动卷={}%",
+        next.status_alert.enabled,
+        next.status_alert.memory_percent,
+        next.status_alert.disk_percent
+    );
+    Ok(())
+}
+
 /// 选一个保存目录；取消返回 None。
 #[tauri::command]
 pub async fn pick_save_directory(app: AppHandle) -> Result<Option<String>, String> {
@@ -315,7 +375,9 @@ pub async fn pick_save_directory(app: AppHandle) -> Result<Option<String>, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{CaptureSettings, OutputSetting, TrendsSetting, DEFAULT_TEMPLATE};
+    use super::{
+        CaptureSettings, OutputSetting, StatusAlertSetting, TrendsSetting, DEFAULT_TEMPLATE,
+    };
 
     #[test]
     fn older_settings_files_gain_output_defaults() {
@@ -366,6 +428,38 @@ mod tests {
         assert!(!settings.trends.notify, "默认不发系统通知");
         assert_eq!(settings.trends.threshold_gb, 5);
         assert_eq!(settings.trends.window_days, 7);
+    }
+
+    #[test]
+    fn older_settings_files_without_status_alert_get_defaults() {
+        let text = r#"{"shortcut":{"enabled":true,"code":"KeyX","meta":true,"shift":true,"alt":false,"ctrl":false}}"#;
+        let settings = serde_json::from_str::<CaptureSettings>(text)
+            .unwrap()
+            .normalized();
+        assert!(!settings.status_alert.enabled, "默认不开启系统提醒");
+        assert_eq!(settings.status_alert.memory_percent, 85);
+        assert_eq!(settings.status_alert.disk_percent, 90);
+    }
+
+    #[test]
+    fn status_alert_percent_is_clamped() {
+        let low = StatusAlertSetting {
+            enabled: true,
+            memory_percent: 0,
+            disk_percent: 0,
+        }
+        .normalized();
+        assert_eq!(low.memory_percent, 10);
+        assert_eq!(low.disk_percent, 10);
+
+        let high = StatusAlertSetting {
+            enabled: true,
+            memory_percent: 999,
+            disk_percent: 999,
+        }
+        .normalized();
+        assert_eq!(high.memory_percent, 99);
+        assert_eq!(high.disk_percent, 99);
     }
 
     #[test]

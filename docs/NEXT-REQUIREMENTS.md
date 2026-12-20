@@ -54,3 +54,16 @@
 | P0-4 | 代码已落地，待 macOS 桌面验收 | 「设置」下拉、截图前的菜单收起、更新对话框与品牌红点分工均已实现，前端类型检查与构建通过。 |
 
 本轮验证：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`（macOS）、`cargo test --bin disklens`（39 项通过）、`npm run typecheck`、`npm run ui:build`。Windows 代码在本机用独立脚手架对 `x86_64-pc-windows-msvc` 做了 `cargo clippy -D warnings` 类型检查，但仍需真机确认抓屏结果。
+
+## 本轮进展（2026 年 12 月 20 日，`main` 的 `37e9a28`）
+
+| 编号 | 状态 | 说明 |
+| --- | --- | --- |
+| P0-1 | 已完成，随 v0.3.3 发布 | Windows 窗口截图已在 v0.3.3 的安装包里。 |
+| P0-2 | 口径已修订 | 清理结果、事件与历史分成「可恢复」与「已释放」两个数字；历史逐项保留处置方式与恢复入口。见 [清理结果的空间语义](CLEANUP-RESULT.md)。 |
+| P0-3 | 已发布 `v0.3.3` | 发布提交 `ff952b5`；更新包签名改由仓库 Actions 密钥完成（`20abcd4`），更新清单与草稿装配进了 CI。当前开发版本 0.3.4。安装、升级与系统签名/公证仍待验收。 |
+| P0-4 | 已被设置中心取代 | PR #12 把入口收成设置中心（通用 / 主题 / 截图 / 提醒 / 更新），旧下拉菜单与独立对话框已删除，见 [托盘菜单与设置中心](TRAY-MENU.md)。 |
+| P1 第 3 项 | 部分完成 | 设置中心已分组；诊断导出脱敏未做。 |
+| P2 Windows 应用清理 | 首版已实现 | 见 [Windows 应用清理](WINDOWS-CLEANUP.md)。 |
+
+同期落地的还有：应用趋势（按天快照、7/30 天增量、30 天走势、异常增长提醒，见 [应用趋势](APP-TRENDS.md) 与 [趋势提醒](TREND-ALERTS.md)）、构建产物只读盘点（见 [构建产物盘点](BUILD-ARTIFACTS.md)）、Windows OCR、Windows 系统框选与 Windows 传感器（GPU 等）。

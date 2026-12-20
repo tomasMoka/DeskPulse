@@ -57,3 +57,21 @@
   .dashboard .metric-value { font-size: 21px; }
   .dashboard-processes { margin-top: 7px; }
 }
+
+/* 进程操作：右键菜单、结果提示与忽略入口。 */
+.process-hint { color: var(--muted); font-size: var(--text-xs); }
+.dashboard tbody tr { cursor: context-menu; }
+.process-note { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--text-xs); }
+.process-pages { gap: 8px; }
+#process-restore { min-height: var(--control-h-xs); padding: 0 var(--control-pad-x-xs); font-size: var(--control-font-sm); }
+.process-menu {
+  position: fixed; z-index: 40; display: grid; min-width: 156px; padding: 4px;
+  border: 1px solid var(--line); border-radius: var(--control-radius-sm); background: var(--panel);
+  box-shadow: 0 8px 24px #00000055;
+}
+.process-menu button {
+  justify-content: flex-start; min-height: var(--control-h-xs); padding: 0 var(--control-pad-x-sm);
+  border: 0; border-radius: var(--control-radius-sm); background: transparent; text-align: left;
+  font-size: var(--control-font-sm);
+}
+.process-menu button:hover:not(:disabled) { background: var(--selected); filter: none; }

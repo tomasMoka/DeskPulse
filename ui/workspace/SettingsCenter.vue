@@ -6,8 +6,10 @@ import { version } from '../../package.json';
 import { getHubSnapshot, stopHubService } from '../shared/device-hub/client';
 import {
   defaultShortcut, delayRange, isModifierKey, isSupportedCode, keyLabel, modifierHint, readCaptureSettings,
-  saveDelay, saveOutput, saveShortcut, saveTrends, shortcutLabel, trendRange, trendWindows,
-  type CaptureSettings, type OutputSetting, type ShortcutSetting, type TrendsSetting,
+  saveDelay, saveOutput, saveShortcut, saveStatusAlert, saveTrends, shortcutLabel, statusAlertRange,
+  trendRange, trendWindows,
+  type CaptureSettings, type OutputSetting, type ShortcutSetting, type StatusAlertSetting,
+  type TrendsSetting,
 } from '../shared/capture-settings';
 import { isMac } from '../shared/platform';
 import { errorText, invoke } from '../shared/tauri';
@@ -47,8 +49,11 @@ const settings = ref<CaptureSettings>({
   delay: { enabled: false, seconds: 3 },
   output: { directory: '', template: 'DeskPulse-{date}-{time}', auto_copy: false, auto_save: false },
   trends: { alert: true, notify: false, threshold_gb: 5, window_days: 7 },
+  status_alert: { enabled: false, memory_percent: 85, disk_percent: 90 },
 });
 const threshold = ref(settings.value.trends.threshold_gb);
+const memoryThreshold = ref(settings.value.status_alert.memory_percent);
+const diskThreshold = ref(settings.value.status_alert.disk_percent);
 const template = ref(settings.value.output.template);
 const autostart = ref(false);
 const autostartBusy = ref(false);
@@ -68,6 +73,8 @@ const shortcutText = isMac ? '⌘,' : 'Ctrl+,';
 function sync(next: CaptureSettings): void {
   settings.value = next;
   threshold.value = next.trends.threshold_gb;
+  memoryThreshold.value = next.status_alert.memory_percent;
+  diskThreshold.value = next.status_alert.disk_percent;
   delaySeconds.value = next.delay.seconds;
   template.value = next.output.template;
 }
@@ -280,6 +287,35 @@ function toggleTrendNotify(event: Event): void {
   const wanted = (event.target as HTMLInputElement).checked;
   void saveTrendSettings({ ...settings.value.trends, notify: wanted },
     wanted ? '异常增长时会发一次系统通知' : '不再发系统通知');
+}
+
+async function saveStatusAlertSetting(next: StatusAlertSetting, note: string): Promise<void> {
+  busy.value = true;
+  try {
+    sync(await saveStatusAlert(next));
+    announce(note);
+  } catch (reason) {
+    announce(errorText(reason));
+  } finally {
+    busy.value = false;
+  }
+}
+
+function toggleStatusAlert(event: Event): void {
+  const wanted = (event.target as HTMLInputElement).checked;
+  void saveStatusAlertSetting({ ...settings.value.status_alert, enabled: wanted },
+    wanted ? '内存或磁盘接近上限时会发系统通知' : '不再发系统状态通知');
+}
+
+function applyStatusAlert(): void {
+  const clamp = (raw: number, fallback: number) => Math.min(statusAlertRange.max,
+    Math.max(statusAlertRange.min, Number.isFinite(raw) ? Math.round(raw) : fallback));
+  const memory = clamp(memoryThreshold.value, settings.value.status_alert.memory_percent);
+  const disk = clamp(Number(diskThreshold.value), settings.value.status_alert.disk_percent);
+  memoryThreshold.value = memory;
+  diskThreshold.value = disk;
+  void saveStatusAlertSetting({ ...settings.value.status_alert, memory_percent: memory, disk_percent: disk },
+    '阈值已设为内存 ' + memory + '%、启动卷 ' + disk + '%');
 }
 
 function changeTrendWindow(event: Event): void {
@@ -508,7 +544,7 @@ defineExpose({ open });
               <li><span>托盘菜单</span><small>截图 → 区域截图 · 延时截图 · 截图工作台</small></li>
               <li><span>状态弹窗</span><small>顶部「截图」按钮</small></li>
               <li><span>本面板</span><small><button type="button" id="capture-now" @click="startAreaCapture">立即区域截图</button></small></li>
-              <li><span>截图工作台</span><small>区域、主屏幕、导入图片与延时；窗口截图仅 macOS</small></li>
+              <li><span>截图工作台</span><small>区域、系统框选、窗口、主屏幕、导入图片与延时</small></li>
             </ul>
           </section>
 
@@ -533,6 +569,25 @@ defineExpose({ open });
             <p class="settings-hint">
               按应用数据目录统计占用，涨过阈值才提醒；减少不提醒，没有可比基准的新应用也不提醒。
               Windows 开发版通知的标题会显示为 PowerShell，安装版正常。
+            </p>
+            <h3 class="settings-section">系统状态</h3>
+            <label class="settings-toggle"><input id="status-alert" type="checkbox"
+              :checked="settings.status_alert.enabled" :disabled="busy" @change="toggleStatusAlert">
+              内存或启动卷接近上限时发系统通知</label>
+            <div class="settings-row">
+              <label class="settings-inline">内存使用率超过
+                <input id="status-memory" v-model.number="memoryThreshold" type="number" :min="statusAlertRange.min"
+                  :max="statusAlertRange.max" step="1" :disabled="busy || !settings.status_alert.enabled"
+                  @change="applyStatusAlert"> %
+              </label>
+              <label class="settings-inline">启动卷使用率超过
+                <input id="status-disk" v-model.number="diskThreshold" type="number" :min="statusAlertRange.min"
+                  :max="statusAlertRange.max" step="1" :disabled="busy || !settings.status_alert.enabled"
+                  @change="applyStatusAlert"> %
+              </label>
+            </div>
+            <p class="settings-hint">
+              后台每分钟看一次内存与启动卷占用，越过阈值才发系统通知；同一项 30 分钟内最多一条。
             </p>
           </section>
 
@@ -588,6 +643,7 @@ defineExpose({ open });
 .settings-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--danger-dot, #e0533f); }
 .settings-pane { min-height: 0; overflow: auto; padding: 14px 18px 16px; }
 .settings-pane h3 { margin: 0 0 10px; color: var(--muted); font-size: var(--text-sm); }
+.settings-pane h3.settings-section { margin-top: 16px; }
 .settings-note { margin: 14px 0 7px; color: var(--muted); font-size: var(--text-sm); }
 .settings-pane > section > .settings-note:first-of-type { margin-top: 0; }
 .settings-hint { margin: 7px 0 0; color: var(--muted); font-size: var(--text-xs); }
